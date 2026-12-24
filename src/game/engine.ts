@@ -1,0 +1,926 @@
+import * as THREE from "three";
+import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
+import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
+import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
+import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
+import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
+import { MonsterActor, PlayerActor, createFlashlight, preloadModels } from "./assets";
+import { GameAudio } from "./audio";
+import {
+  EXIT, GH, CELL, LOCKERS, PLAYER_SPAWNS, PROP_BOXES, SPOTS, WALL_BOXES,
+  doorInfo, lineOfSight, resolveCircle, roomAt, type Box,
+} from "./map";
+import { MonsterAI } from "./monsterAI";
+import type { Message, Session, Snapshot } from "./net";
+import {
+  DIFFICULTY, type HudState, type ItemSpawn, type MatchConfig, type MonsterState, type PlayerState, type Settings,
+} from "./types";
+import { World, makeCone } from "./world";
+
+const EYE = 1.64;
+const RADIUS = 0.32;
+const SOLIDS: Box[] = [...WALL_BOXES, ...PROP_BOXES];
+
+export function createItems(): ItemSpawn[] {
+  const order = SPOTS.map((_, i) => i).sort(() => Math.random() - 0.5);
+  const roomOf = (i: number) => roomAt(SPOTS[i].x, SPOTS[i].z)?.id ?? `hall${i}`;
+  // five key cards always land in five different rooms
+  const keys: number[] = [];
+  const used = new Set<string>();
+  for (const s of order) {
+    if (keys.length === 5) break;
+    if (used.has(roomOf(s))) continue;
+    used.add(roomOf(s));
+    keys.push(s);
+  }
+  const rest = order.filter((s) => !keys.includes(s));
+  const kinds = [
+    ...Array(5).fill("battery"),
+    ...Array(4).fill("energy"),
+    ...Array(4).fill("note"),
+  ] as ItemSpawn["kind"][];
+  let note = 0;
+  const items: ItemSpawn[] = keys.map((spot, id) => ({ id, kind: "key", spot }));
+  kinds.forEach((kind, k) => {
+    items.push({ id: items.length, kind, spot: rest[k], note: kind === "note" ? note++ : undefined });
+  });
+  return items;
+}
+
+const GradeShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    time: { value: 0 },
+    hurt: { value: 0 },
+    fear: { value: 0 },
+  },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float time; uniform float hurt; uniform float fear; varying vec2 vUv;
+    float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
+    void main(){
+      vec2 d = vUv - 0.5;
+      float r = dot(d,d);
+      float ab = 0.0025 + fear*0.006 + hurt*0.012;
+      vec3 c;
+      c.r = texture2D(tDiffuse, vUv + d*ab*r*6.0).r;
+      c.g = texture2D(tDiffuse, vUv).g;
+      c.b = texture2D(tDiffuse, vUv - d*ab*r*6.0).b;
+      float l = dot(c, vec3(0.299,0.587,0.114));
+      c = mix(c, vec3(l), 0.18 + fear*0.3);
+      c *= 1.0 - smoothstep(0.12, 0.55, r) * (0.75 + fear*0.2);
+      c += (h(vUv*vec2(1920.0,1080.0) + fract(time)*91.0) - 0.5) * 0.045;
+      c = mix(c, vec3(0.35,0.0,0.0), hurt * smoothstep(0.02, 0.4, r));
+      gl_FragColor = vec4(c,1.0);
+    }`,
+};
+
+interface Remote {
+  actor: PlayerActor;
+  state: PlayerState;
+  x: number;
+  z: number;
+  yaw: number;
+  /** false until the first network update arrives */
+  seen: boolean;
+  silence: number;
+}
+
+export interface GameOptions {
+  config: MatchConfig;
+  net: Session | null;
+  settings: Settings;
+  onHud: (h: HudState) => void;
+  onPointerLost: () => void;
+  onDisconnect: (reason: string) => void;
+}
+
+export class Game {
+  private opts: GameOptions;
+  private renderer: THREE.WebGLRenderer;
+  private composer?: EffectComposer;
+  private grade?: ShaderPass;
+  private scene = new THREE.Scene();
+  private camera = new THREE.PerspectiveCamera(72, 1, 0.05, 80);
+  private world: World;
+  private audio: GameAudio;
+  private monster = new MonsterActor();
+  private screamMonster = new MonsterActor();
+  private screamLight = new THREE.PointLight(0xff1505, 0, 6, 1.2);
+  private monsterState: MonsterState;
+  private ai?: MonsterAI;
+  private remotes = new Map<string, Remote>();
+  private el: HTMLElement;
+  private selfId: string;
+  private isHost: boolean;
+
+  private pos = new THREE.Vector3();
+  private yaw = 0;
+  private pitch = 0;
+  private hp = 100;
+  private battery = 100;
+  private lightOn = true;
+  private boost = 0;
+  private locker = -1;
+  private lockerYaw = 0;
+  private move = 0;
+  private bob = 0;
+  private hurt = 0;
+  private shake = 0;
+
+  private doorsOpen = doorInfo.map(() => false);
+  private taken = new Set<number>();
+  private keys = 0;
+  private won = false;
+  private time = 0;
+  private phase: HudState["phase"] = "play";
+  private screamT = 0;
+  private screamDir = new THREE.Vector3(0, 0, -1);
+
+  private flashlight = new THREE.SpotLight(0xfff0d6, 0, 20, 0.47, 0.6, 1.25);
+  private fill = new THREE.PointLight(0xcfd8ff, 0.12, 2.2, 1.5);
+  private torch = createFlashlight(true);
+  private cone: THREE.Mesh;
+  private dust: THREE.Points;
+
+  private keysDown = new Set<string>();
+  private stick = { x: 0, y: 0 };
+  private runToggle = false;
+  private dragging: { id: number; x: number; y: number } | null = null;
+  private hadLock = false;
+  paused = false;
+
+  private prompt = "";
+  private action: (() => void) | null = null;
+  private toast = "";
+  private toastT = 0;
+  private note = -1;
+
+  private raf = 0;
+  private bgTimer = 0;
+  private last = performance.now();
+  private hudT = 0;
+  private netT = 0;
+  private snapSilence = -1; // armed by the first snapshot
+  private loading = true;
+  private disposed = false;
+  private cleanup: (() => void)[] = [];
+
+  constructor(container: HTMLElement, opts: GameOptions) {
+    this.opts = opts;
+    const { config, net, settings } = opts;
+    const ultra = settings.quality === "ultra";
+    this.selfId = net?.id ?? "host";
+    this.isHost = !net || net.isHost;
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: !ultra, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(ultra ? Math.min(devicePixelRatio, 1.6) : Math.min(devicePixelRatio, 1));
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.el = this.renderer.domElement;
+    this.el.style.cssText = "width:100%;height:100%;display:block;touch-action:none";
+    container.appendChild(this.el);
+
+    this.scene.background = new THREE.Color(0x010203);
+    this.scene.fog = new THREE.FogExp2(0x020304, 0.082);
+    this.scene.add(new THREE.HemisphereLight(0x4a566c, 0x120d0a, 0.42));
+    this.world = new World(this.scene, ultra);
+    this.world.spawnItems(config.items);
+
+    // first person flashlight
+    this.camera.rotation.order = "YXZ";
+    this.scene.add(this.camera);
+    this.torch.position.set(0.23, -0.2, -0.42);
+    this.torch.rotation.set(0.03, 0.06, 0);
+    this.flashlight.position.set(0.16, -0.14, -0.05);
+    this.flashlight.target.position.set(0, -0.05, -6);
+    this.flashlight.castShadow = true;
+    this.flashlight.shadow.mapSize.setScalar(ultra ? 1024 : 512);
+    this.flashlight.shadow.camera.near = 0.3;
+    this.flashlight.shadow.bias = -0.0006;
+    this.flashlight.shadow.normalBias = 0.02;
+    this.cone = makeCone(7, 0.4, ultra ? 0.075 : 0.05);
+    this.cone.position.set(0.2, -0.17, -0.55);
+    this.fill.position.set(-0.1, 0.1, -0.1);
+    this.camera.add(this.torch, this.flashlight, this.flashlight.target, this.cone, this.fill);
+
+    // dust motes floating in the beam
+    const n = ultra ? 260 : 90;
+    const dp = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const z = 0.7 + Math.random() * 4.5;
+      const r = Math.sqrt(Math.random()) * z * 0.38;
+      const a = Math.random() * Math.PI * 2;
+      dp.set([Math.cos(a) * r, Math.sin(a) * r, -z], i * 3);
+    }
+    const dg = new THREE.BufferGeometry();
+    dg.setAttribute("position", new THREE.BufferAttribute(dp, 3));
+    this.dust = new THREE.Points(
+      dg,
+      new THREE.PointsMaterial({ color: 0xfff2da, size: 0.004, transparent: true, opacity: 0.22, depthWrite: false, blending: THREE.AdditiveBlending }),
+    );
+    this.camera.add(this.dust);
+
+    this.scene.add(this.monster.root);
+    this.screamMonster.root.visible = false;
+    this.scene.add(this.screamMonster.root, this.screamLight);
+
+    const index = Math.max(0, config.players.findIndex((p) => p.id === this.selfId));
+    this.pos.set(PLAYER_SPAWNS[index].x, 0, PLAYER_SPAWNS[index].z);
+    config.players.forEach((p, i) => {
+      if (p.id === this.selfId) return;
+      const s = PLAYER_SPAWNS[i % PLAYER_SPAWNS.length];
+      const actor = new PlayerActor(p.gender, p.name, makeCone(6, 0.38, 0.1));
+      this.scene.add(actor.root);
+      this.remotes.set(p.id, {
+        actor,
+        state: { id: p.id, x: s.x, z: s.z, yaw: 0, pitch: 0, light: true, locker: -1, move: 0, alive: false },
+        seen: false,
+        silence: 0,
+        x: s.x,
+        z: s.z,
+        yaw: 0,
+      });
+    });
+
+    if (this.isHost) this.ai = new MonsterAI(config.difficulty);
+    this.monsterState = this.ai?.state ?? new MonsterAI(config.difficulty).state;
+    this.monster.root.position.set(this.monsterState.x, 0, this.monsterState.z);
+
+    this.audio = new GameAudio(this.scene, this.camera, this.monster.root, settings.volume);
+
+    if (ultra) {
+      this.composer = new EffectComposer(
+        this.renderer,
+        new THREE.WebGLRenderTarget(2, 2, { samples: 4, type: THREE.HalfFloatType }),
+      );
+      this.composer.addPass(new RenderPass(this.scene, this.camera));
+      this.composer.addPass(new UnrealBloomPass(new THREE.Vector2(512, 512), 0.35, 0.5, 0.92));
+      this.composer.addPass(new OutputPass());
+      this.grade = new ShaderPass(GradeShader);
+      this.composer.addPass(this.grade);
+    }
+
+    this.bindInput();
+    if (net) this.bindNet(net);
+    this.resize();
+    this.say("Найдите 5 ключ-карт и откройте ворота «ВЫХОД»", 7);
+
+    void Promise.race([preloadModels(), new Promise((r) => setTimeout(r, 20000))]).then(async () => {
+      if (this.disposed) return;
+      await this.renderer.compileAsync(this.scene, this.camera).catch(() => {});
+      this.loading = false;
+    });
+
+    this.raf = requestAnimationFrame(this.frame);
+    // keep the host simulation alive when its tab is in the background
+    this.bgTimer = window.setInterval(() => {
+      if (document.hidden && net) this.tick(false);
+    }, 50);
+  }
+
+  /* ---------------- input ---------------- */
+
+  private bindInput() {
+    const on = <K extends keyof WindowEventMap>(t: EventTarget, type: K, fn: (e: WindowEventMap[K]) => void) => {
+      t.addEventListener(type, fn as EventListener);
+      this.cleanup.push(() => t.removeEventListener(type, fn as EventListener));
+    };
+    on(window, "keydown", (e) => {
+      if (this.paused) return;
+      this.keysDown.add(e.code);
+      if (e.repeat) return;
+      if (e.code === "KeyE") this.interact();
+      if (e.code === "KeyF") this.toggleLight();
+    });
+    on(window, "keyup", (e) => this.keysDown.delete(e.code));
+    on(window, "blur", () => this.keysDown.clear());
+    on(window, "resize", () => this.resize());
+    on(this.el, "pointerdown", (e) => {
+      if (e.pointerType !== "mouse" || this.phase !== "play") return;
+      this.requestLock();
+      this.dragging = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    });
+    on(window, "pointerup", () => (this.dragging = null));
+    on(window, "mousemove", (e) => {
+      if (this.paused) return;
+      if (document.pointerLockElement === this.el) this.look(e.movementX, e.movementY);
+      else if (this.dragging) {
+        // fallback when pointer lock is unavailable (e.g. inside an iframe)
+        this.look((e.clientX - this.dragging.x) * 1.6, (e.clientY - this.dragging.y) * 1.6);
+        this.dragging.x = e.clientX;
+        this.dragging.y = e.clientY;
+      }
+    });
+    on(document, "pointerlockchange" as keyof WindowEventMap, () => {
+      const locked = document.pointerLockElement === this.el;
+      if (locked) this.hadLock = true;
+      else if (this.hadLock && this.phase === "play") {
+        this.hadLock = false;
+        this.opts.onPointerLost();
+      }
+    });
+  }
+
+  requestLock() {
+    try {
+      const p = this.el.requestPointerLock?.() as unknown as Promise<void> | undefined;
+      p?.catch?.(() => {});
+    } catch {
+      /* drag-look still works */
+    }
+  }
+
+  look(dx: number, dy: number) {
+    if (this.phase !== "play") return;
+    const k = 0.0022 * this.opts.settings.sensitivity;
+    this.yaw -= dx * k;
+    this.pitch = THREE.MathUtils.clamp(this.pitch - dy * k, -1.35, 1.35);
+    if (this.locker >= 0)
+      this.yaw = this.lockerYaw + THREE.MathUtils.clamp(this.yaw - this.lockerYaw, -0.75, 0.75);
+  }
+
+  setStick(x: number, y: number) {
+    this.stick.x = x;
+    this.stick.y = y;
+  }
+
+  setRun(v: boolean) {
+    this.runToggle = v;
+  }
+
+  toggleLight() {
+    if (this.phase !== "play") return;
+    if (!this.lightOn && this.battery <= 0) return this.say("Фонарь разряжен — найдите батарейку");
+    this.lightOn = !this.lightOn;
+  }
+
+  interact() {
+    if (this.phase !== "play" || this.loading) return;
+    if (this.note >= 0) {
+      this.note = -1;
+      return;
+    }
+    this.action?.();
+  }
+
+  setPaused(p: boolean) {
+    this.paused = p;
+    if (p) {
+      this.keysDown.clear();
+      this.stick.x = this.stick.y = 0;
+      this.dragging = null;
+    }
+  }
+
+  applySettings(s: Settings) {
+    this.opts.settings = s;
+    this.audio.setVolume(s.volume);
+  }
+
+  private say(text: string, seconds = 3) {
+    this.toast = text;
+    this.toastT = seconds;
+  }
+
+  /* ---------------- networking ---------------- */
+
+  private bindNet(net: Session) {
+    net.onGame = (msg: Message, from: string) => {
+      if (this.isHost) {
+        const r = this.remotes.get(from);
+        if (!r) return;
+        if (msg.t === "state") {
+          r.state = { ...msg.state, id: from };
+          r.seen = true;
+          r.silence = 0;
+        }
+        else if (msg.t === "door") this.hostDoor(msg.id, r.state.x, r.state.z);
+        else if (msg.t === "pickup") this.hostPickup(msg.id, from);
+        else if (msg.t === "exit") this.hostExit();
+      } else if (msg.t === "snap") this.applySnapshot(msg);
+      else if (msg.t === "granted") this.applyItem(msg.id);
+      else if (msg.t === "hit") this.takeHit();
+      else if (msg.t === "toast") this.say(msg.text);
+    };
+    net.onLeave = (id) => {
+      const r = this.remotes.get(id);
+      if (!r) return;
+      this.say("Напарник отключился");
+      r.actor.dispose();
+      this.remotes.delete(id);
+    };
+    net.onClosed = (reason) => this.opts.onDisconnect(reason);
+  }
+
+  private announce(text: string) {
+    this.say(text);
+    this.opts.net?.broadcast({ t: "toast", text });
+  }
+
+  private selfState(): PlayerState {
+    return {
+      id: this.selfId,
+      x: this.pos.x,
+      z: this.pos.z,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      light: this.lightOn && this.locker < 0,
+      locker: this.locker,
+      move: this.move,
+      alive: this.phase === "play",
+    };
+  }
+
+  private allStates() {
+    return [this.selfState(), ...[...this.remotes.values()].map((r) => r.state)];
+  }
+
+  private applySnapshot(s: Snapshot) {
+    this.snapSilence = 0;
+    for (const p of s.players) {
+      const r = this.remotes.get(p.id);
+      if (r) {
+        r.state = p;
+        r.seen ||= p.alive;
+      }
+    }
+    for (const [id, r] of this.remotes)
+      if (!s.players.some((p) => p.id === id)) {
+        r.actor.dispose();
+        this.remotes.delete(id);
+      }
+    this.monsterState = s.monster;
+    s.doors.split("").forEach((c, i) => this.setDoor(i, c === "1"));
+    for (const id of s.taken) this.removeItem(id);
+    if (s.keys !== this.keys) {
+      this.keys = s.keys;
+      this.world.setKeys(s.keys);
+    }
+    this.time = s.time;
+    if (s.won) this.win();
+  }
+
+  private setDoor(id: number, open: boolean) {
+    if (this.doorsOpen[id] === open) return;
+    this.doorsOpen[id] = open;
+    this.audio.door(doorInfo[id].x, doorInfo[id].z);
+  }
+
+  private hostDoor(id: number, px: number, pz: number) {
+    const d = doorInfo[id];
+    if (!d || Math.hypot(d.x - px, d.z - pz) > 3) return;
+    const open = !this.doorsOpen[id];
+    if (!open) {
+      const inWay = [this.monsterState, ...this.allStates()].some(
+        (p) => Math.abs(p.x - d.x) < (d.alongX ? 0.95 : 0.45) && Math.abs(p.z - d.z) < (d.alongX ? 0.45 : 0.95),
+      );
+      if (inWay) return;
+    }
+    this.setDoor(id, open);
+    this.ai?.hear(d.x, d.z, 10);
+  }
+
+  private hostPickup(id: number, by: string) {
+    const item = this.world.items.find((i) => i.spawn.id === id);
+    if (!item || this.taken.has(id)) return;
+    const kind = item.spawn.kind;
+    // notes stay on the table so that every player can read them
+    if (kind !== "note") this.removeItem(id);
+    if (kind === "key") {
+      this.keys++;
+      this.world.setKeys(this.keys);
+      this.announce(this.keys >= 5 ? "Все карты собраны! Бегите к воротам «ВЫХОД»!" : `Ключ-карта найдена: ${this.keys}/5`);
+    }
+    if (by === this.selfId) this.applyItem(id);
+    else this.opts.net?.sendTo(by, { t: "granted", id });
+  }
+
+  /** Personal effect of a picked item */
+  private applyItem(id: number) {
+    const item = this.opts.config.items.find((i) => i.id === id);
+    if (!item) return;
+    if (item.kind === "battery") {
+      this.battery = Math.min(100, this.battery + 45);
+      this.hp = Math.min(100, this.hp + 35);
+      this.say("Батарея: заряд +45%, здоровье +35");
+    } else if (item.kind === "energy") {
+      this.boost = 12;
+      this.audio.play("drink", 0.8);
+      this.say("Энергетик: бег быстрее на 35% (12 сек)");
+    } else if (item.kind === "note") this.note = item.note ?? 0;
+  }
+
+  private removeItem(id: number) {
+    if (this.taken.has(id)) return;
+    this.taken.add(id);
+    const item = this.world.items.find((i) => i.spawn.id === id);
+    item?.obj.removeFromParent();
+  }
+
+  private hostExit() {
+    if (this.keys >= 5) this.win();
+  }
+
+  private win() {
+    if (this.won) return;
+    this.won = true;
+    if (this.phase === "screamer") return;
+    this.phase = "won";
+    this.audio.quiet();
+    this.audio.play("door", 1);
+    document.exitPointerLock?.();
+  }
+
+  /* ---------------- damage & screamer ---------------- */
+
+  private takeHit() {
+    if (this.phase !== "play") return;
+    this.hp -= DIFFICULTY[this.opts.config.difficulty].damage;
+    this.hurt = 1;
+    this.shake = 1;
+    this.note = -1;
+    if (this.locker >= 0) this.leaveLocker();
+    if (this.hp > 0) {
+      this.audio.play("screamer", 0.35);
+      this.say("Она ранила вас! Бегите!");
+      return;
+    }
+    this.startScreamer();
+  }
+
+  private startScreamer() {
+    this.hp = 0;
+    this.phase = "screamer";
+    this.screamT = 0;
+    this.move = 0;
+    const dx = this.monsterState.x - this.pos.x,
+      dz = this.monsterState.z - this.pos.z;
+    const base = Math.atan2(dx, dz);
+    // prefer her real direction, but never put the face inside a wall
+    for (let k = 0; k < 8; k++) {
+      const a = base + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 4);
+      this.screamDir.set(Math.sin(a), 0, Math.cos(a));
+      if (lineOfSight(this.pos.x, this.pos.z, this.pos.x + this.screamDir.x * 1.3, this.pos.z + this.screamDir.z * 1.3, this.doorsOpen)) break;
+    }
+    this.yaw = Math.atan2(-this.screamDir.x, -this.screamDir.z);
+    this.pitch = 0;
+    this.monster.root.visible = false;
+    const m = this.screamMonster.root;
+    m.visible = true;
+    m.rotation.y = Math.atan2(-this.screamDir.x, -this.screamDir.z);
+    this.torch.visible = this.cone.visible = this.dust.visible = false;
+    this.audio.quiet();
+    this.audio.play("screamer", 1.4);
+    navigator.vibrate?.([200, 60, 400]);
+    document.exitPointerLock?.();
+  }
+
+  private updateScreamer(dt: number) {
+    this.screamT += dt;
+    const t = this.screamT;
+    const fall = THREE.MathUtils.smoothstep(t, 1.8, 2.5);
+    this.screamMonster.update(dt, "attack");
+    // face stays ~0.6 m from the lens
+    const lunge = Math.max(0, 0.5 - t * 4);
+    const dist = 1.02 + lunge + fall * 0.15;
+    this.screamMonster.root.position.set(this.pos.x + this.screamDir.x * dist, 0, this.pos.z + this.screamDir.z * dist);
+    const shake = (1 - fall) * 0.045;
+    this.camera.position.set(
+      this.pos.x + (Math.random() - 0.5) * shake,
+      THREE.MathUtils.lerp(1.63, 0.22, fall) + (Math.random() - 0.5) * shake,
+      this.pos.z + (Math.random() - 0.5) * shake,
+    );
+    this.camera.rotation.set(
+      THREE.MathUtils.lerp(0.02, 0.75, fall) + (Math.random() - 0.5) * shake,
+      this.yaw + (Math.random() - 0.5) * shake,
+      fall * 1.25 + (Math.random() - 0.5) * shake * 2,
+    );
+    this.screamLight.position.set(this.pos.x + this.screamDir.x * 0.2, 1.5, this.pos.z + this.screamDir.z * 0.2);
+    this.screamLight.intensity = t < 3.4 ? (Math.sin(t * 38) > 0 ? 3.5 : 0.5) * (1 - fall * 0.6) : 0;
+    this.flashlight.position.set(0, -0.1, 0);
+    this.flashlight.intensity = Math.random() > 0.2 ? 2.5 : 0.4;
+    this.renderer.toneMappingExposure = 1.1;
+    this.hurt = Math.sin(t * 17) > 0.4 ? 0.55 : 0.1;
+    if (t > 3.7) {
+      this.phase = this.won ? "won" : "dead";
+      this.screamLight.intensity = 0;
+      this.hurt = 0;
+    }
+  }
+
+  /* ---------------- local player ---------------- */
+
+  private blockers(): Box[] {
+    return [...SOLIDS, ...doorInfo.filter((d) => !this.doorsOpen[d.id]).map((d) => d.box)];
+  }
+
+  private leaveLocker() {
+    const l = LOCKERS[this.locker];
+    if (!l) return;
+    this.locker = -1;
+    this.pos.set(l.x + Math.sin(l.rot) * 0.82, 0, l.z + Math.cos(l.rot) * 0.82);
+    this.audio.door(l.x, l.z);
+  }
+
+  private enterLocker(id: number) {
+    if ([...this.remotes.values()].some((r) => r.state.alive && r.state.locker === id)) return this.say("Шкаф занят");
+    const l = LOCKERS[id];
+    this.locker = id;
+    this.pos.set(l.x + Math.sin(l.rot) * 0.06, 0, l.z + Math.cos(l.rot) * 0.06);
+    this.lockerYaw = this.yaw = l.rot + Math.PI;
+    this.pitch = 0;
+    this.audio.door(l.x, l.z);
+  }
+
+  private updatePlayer(dt: number) {
+    let ix = this.stick.x,
+      iy = this.stick.y;
+    const k = this.keysDown;
+    if (k.has("KeyW") || k.has("ArrowUp")) iy += 1;
+    if (k.has("KeyS") || k.has("ArrowDown")) iy -= 1;
+    if (k.has("KeyA") || k.has("ArrowLeft")) ix -= 1;
+    if (k.has("KeyD") || k.has("ArrowRight")) ix += 1;
+    const len = Math.hypot(ix, iy);
+    if (len > 1) {
+      ix /= len;
+      iy /= len;
+    }
+    const run = k.has("ShiftLeft") || k.has("ShiftRight") || this.runToggle;
+    this.boost = Math.max(0, this.boost - dt);
+    const speed = run ? 4.25 * (this.boost > 0 ? 1.35 : 1) : 2.35;
+    this.move = 0;
+    if (this.locker < 0 && len > 0.12) {
+      const sin = Math.sin(this.yaw),
+        cos = Math.cos(this.yaw);
+      const p = {
+        x: this.pos.x + (ix * cos - iy * sin) * speed * dt,
+        z: this.pos.z + (-ix * sin - iy * cos) * speed * dt,
+      };
+      resolveCircle(p, RADIUS, this.blockers());
+      const moved = Math.hypot(p.x - this.pos.x, p.z - this.pos.z);
+      this.pos.x = p.x;
+      this.pos.z = p.z;
+      if (moved > dt * 0.4) this.move = run ? 2 : 1;
+    }
+
+    if (this.lightOn && this.locker < 0) {
+      this.battery = Math.max(0, this.battery - DIFFICULTY[this.opts.config.difficulty].drain * dt);
+      if (this.battery <= 0) {
+        this.lightOn = false;
+        this.say("Батарея села");
+      }
+    }
+
+    this.bob += dt * (this.move === 2 ? 11 : this.move === 1 ? 7 : 1.4);
+    const amp = this.move === 2 ? 0.055 : this.move === 1 ? 0.03 : 0.006;
+    this.shake = Math.max(0, this.shake - dt * 1.6);
+    const s = this.shake * 0.06;
+    this.camera.position.set(
+      this.pos.x + (Math.random() - 0.5) * s,
+      (this.locker >= 0 ? 1.56 : EYE + Math.sin(this.bob * (this.move ? 2 : 1)) * amp * 0.7) + (Math.random() - 0.5) * s,
+      this.pos.z + (Math.random() - 0.5) * s,
+    );
+    this.camera.rotation.set(this.pitch, this.yaw, this.move ? Math.sin(this.bob) * amp * 0.12 : 0);
+    this.torch.position.set(0.23 + Math.cos(this.bob) * amp * 0.25, -0.2 + Math.abs(Math.sin(this.bob)) * amp * 0.3, -0.42);
+    this.torch.visible = this.locker < 0;
+  }
+
+  private findInteraction() {
+    this.prompt = "";
+    this.action = null;
+    if (this.phase !== "play") return;
+    if (this.locker >= 0) {
+      this.prompt = "Выйти из шкафа";
+      this.action = () => this.leaveLocker();
+      return;
+    }
+    const fx = -Math.sin(this.yaw),
+      fz = -Math.cos(this.yaw);
+    let best = Infinity;
+    const consider = (x: number, z: number, reach: number, bias: number, prompt: string, fn: () => void) => {
+      const dx = x - this.pos.x,
+        dz = z - this.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (d > reach) return;
+      const facing = d > 0.01 ? (dx * fx + dz * fz) / d : 1;
+      if (facing < 0.55) return;
+      const score = d - facing + bias;
+      if (score < best) {
+        best = score;
+        this.prompt = prompt;
+        this.action = fn;
+      }
+    };
+    const names = { key: "Взять ключ-карту", battery: "Взять батарейку", energy: "Выпить энергетик", note: "Прочитать записку" };
+    for (const it of this.world.items) {
+      if (this.taken.has(it.spawn.id)) continue;
+      if (!lineOfSight(this.pos.x, this.pos.z, it.pos.x, it.pos.z, this.doorsOpen)) continue;
+      consider(it.pos.x, it.pos.z, 1.9, -1, names[it.spawn.kind], () => {
+        if (this.isHost) this.hostPickup(it.spawn.id, this.selfId);
+        else this.opts.net?.send({ t: "pickup", id: it.spawn.id });
+      });
+    }
+    for (const d of doorInfo)
+      consider(d.x, d.z, 2.1, 0, this.doorsOpen[d.id] ? "Закрыть дверь" : "Открыть дверь", () => {
+        if (this.isHost) this.hostDoor(d.id, this.pos.x, this.pos.z);
+        else this.opts.net?.send({ t: "door", id: d.id });
+      });
+    for (const l of LOCKERS) consider(l.x, l.z, 1.6, 0, "Спрятаться в шкаф", () => this.enterLocker(l.id));
+    consider((EXIT.i + 0.5) * CELL, GH * CELL, 2.4, 0, this.keys >= 5 ? "Открыть ворота «ВЫХОД»" : `Ворота заперты: карты ${this.keys}/5`, () => {
+      if (this.keys < 5) return this.say(`Нужно ещё ключ-карт: ${5 - this.keys}`);
+      if (this.isHost) this.hostExit();
+      else this.opts.net?.send({ t: "exit" });
+    });
+  }
+
+  /* ---------------- loop ---------------- */
+
+  private resize() {
+    const w = this.el.parentElement?.clientWidth || innerWidth;
+    const h = this.el.parentElement?.clientHeight || innerHeight;
+    this.renderer.setSize(w, h, false);
+    this.composer?.setPixelRatio(this.renderer.getPixelRatio());
+    this.composer?.setSize(w, h);
+    this.camera.aspect = w / h;
+    // keep a usable horizontal view in portrait
+    this.camera.fov = w / h < 1 ? 86 : 72;
+    this.camera.updateProjectionMatrix();
+  }
+
+  private frame = () => {
+    if (this.disposed) return;
+    this.raf = requestAnimationFrame(this.frame);
+    this.tick(true);
+  };
+
+  private tick(render: boolean) {
+    const now = performance.now();
+    const dt = Math.min(0.06, (now - this.last) / 1000);
+    this.last = now;
+    if (this.loading) {
+      this.emit(dt);
+      return;
+    }
+    const net = this.opts.net;
+    if (this.paused && !net) {
+      if (render) this.draw();
+      return;
+    }
+    if (this.phase === "play") this.updatePlayer(dt);
+    else if (this.phase === "screamer") this.updateScreamer(dt);
+
+    if (this.isHost && !this.won) {
+      this.time += dt;
+      this.ai!.update(
+        dt,
+        this.allStates(),
+        this.doorsOpen,
+        (id) => this.setDoor(id, true),
+        (victim) => {
+          if (victim === this.selfId) this.takeHit();
+          else net?.sendTo(victim, { t: "hit" });
+        },
+      );
+      this.monsterState = this.ai!.state;
+    }
+
+    // dead-connection watchdog (a closed tab does not always close the channel)
+    if (net && !this.isHost && this.snapSilence >= 0) {
+      this.snapSilence += dt;
+      if (this.snapSilence > 12) {
+        this.snapSilence = -1;
+        this.opts.onDisconnect("Связь с хостом потеряна.");
+        return;
+      }
+    }
+    if (net && this.isHost)
+      for (const [id, r] of this.remotes) {
+        if (!r.seen) continue;
+        r.silence += dt;
+        if (r.silence > 15) net.onLeave(id);
+      }
+
+    // network out
+    this.netT += dt;
+    if (net && this.netT >= 1 / 15) {
+      this.netT = 0;
+      if (this.isHost)
+        net.broadcast({
+          t: "snap",
+          players: this.allStates(),
+          monster: this.monsterState,
+          doors: this.doorsOpen.map((d) => (d ? "1" : "0")).join(""),
+          taken: [...this.taken],
+          keys: this.keys,
+          won: this.won,
+          time: this.time,
+        });
+      else net.send({ t: "state", state: this.selfState() });
+    }
+
+    // monster
+    const m = this.monster.root;
+    const ms = this.monsterState;
+    const a = this.isHost ? 1 : Math.min(1, dt * 10);
+    m.position.x += (ms.x - m.position.x) * a;
+    m.position.z += (ms.z - m.position.z) * a;
+    m.rotation.y += Math.atan2(Math.sin(ms.yaw - m.rotation.y), Math.cos(ms.yaw - m.rotation.y)) * a;
+    this.monster.update(dt, this.won ? "idle" : ms.anim);
+
+    for (const r of this.remotes.values()) {
+      const s = r.state;
+      const b = Math.min(1, dt * 12);
+      r.x += (s.x - r.x) * b;
+      r.z += (s.z - r.z) * b;
+      r.yaw += Math.atan2(Math.sin(s.yaw - r.yaw), Math.cos(s.yaw - r.yaw)) * b;
+      r.actor.root.position.set(r.x, 0, r.z);
+      r.actor.root.rotation.y = r.yaw + Math.PI;
+      r.actor.update(dt, s.move, s.light, s.pitch, s.locker >= 0 || !s.alive);
+    }
+
+    const dist = Math.hypot(ms.x - this.pos.x, ms.z - this.pos.z);
+    if (this.phase === "play") {
+      // the Crying One disturbs the flashlight
+      let power = this.lightOn && this.locker < 0 ? 1 : 0;
+      if (power && dist < 6 && Math.random() < 0.08 + (6 - dist) * 0.07) power = Math.random() * 0.25;
+      if (power && this.battery < 15) power *= 0.55 + Math.random() * 0.2;
+      this.flashlight.intensity = 30 * power;
+      // eyes adapt to the dark inside a locker
+      this.renderer.toneMappingExposure = this.locker >= 0 ? 2.8 : 1.15;
+      this.cone.visible = this.dust.visible = power > 0.2;
+      const moveAnim = ms.anim === "run" ? 2 : ms.anim === "walk" ? 1 : 0;
+      this.audio.update(dist, this.move, moveAnim, this.boost > 0);
+    } else if (this.phase !== "screamer") {
+      this.flashlight.intensity = this.phase === "won" ? 20 : 0;
+      this.cone.visible = this.dust.visible = false;
+    }
+    (this.cone.material as THREE.ShaderMaterial).uniforms.time.value = now / 1000;
+    this.dust.rotation.z = now / 26000;
+
+    this.world.update(dt, this.camera.position, this.doorsOpen);
+    this.findInteraction();
+    if (this.phase !== "screamer") this.hurt = Math.max(0, this.hurt - dt * 0.9);
+    this.toastT -= dt;
+    this.emit(dt, dist);
+
+    if (render) this.draw();
+  }
+
+  private draw() {
+    if (this.grade) {
+      const u = this.grade.uniforms;
+      u.time.value = performance.now() / 1000;
+      u.hurt.value = this.hurt * 0.8;
+      u.fear.value = Math.max(0, 1 - Math.hypot(this.monsterState.x - this.pos.x, this.monsterState.z - this.pos.z) / 9);
+      this.composer!.render();
+    } else this.renderer.render(this.scene, this.camera);
+  }
+
+  private emit(dt: number, dist = 99) {
+    this.hudT -= dt;
+    if (this.hudT > 0) return;
+    this.hudT = 0.08;
+    this.opts.onHud({
+      loading: this.loading,
+      hp: Math.max(0, this.hp),
+      battery: this.battery,
+      keys: this.keys,
+      energy: this.boost,
+      light: this.lightOn,
+      prompt: this.prompt,
+      toast: this.toastT > 0 ? this.toast : "",
+      note: this.note,
+      hidden: this.locker >= 0,
+      danger: Math.max(0, Math.min(1, (14 - dist) / 12)),
+      hurt: this.hurt,
+      phase: this.phase,
+      time: this.time,
+      locked: document.pointerLockElement === this.el,
+      team: [...this.remotes.entries()].map(([id, r]) => ({
+        name: this.opts.config.players.find((p) => p.id === id)?.name ?? "?",
+        alive: !r.seen || r.state.alive,
+      })),
+    });
+  }
+
+  dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    clearInterval(this.bgTimer);
+    this.cleanup.forEach((f) => f());
+    if (document.pointerLockElement === this.el) document.exitPointerLock();
+    this.audio.dispose();
+    this.composer?.dispose();
+    this.scene.traverse((o) => {
+      const l = o as THREE.SpotLight;
+      if (l.isSpotLight) l.dispose();
+    });
+    this.renderer.dispose();
+    this.renderer.forceContextLoss();
+    this.el.remove();
+  }
+
+}

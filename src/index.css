@@ -1,0 +1,65 @@
+@import "@fontsource/oswald/latin-300.css";
+@import "@fontsource/oswald/latin-500.css";
+@import "@fontsource/oswald/latin-700.css";
+@import "@fontsource/oswald/cyrillic-300.css";
+@import "@fontsource/oswald/cyrillic-500.css";
+@import "@fontsource/oswald/cyrillic-700.css";
+@import "@fontsource/cormorant-garamond/latin-700.css";
+@import "@fontsource/cormorant-garamond/cyrillic-700.css";
+@import "tailwindcss";
+
+@custom-variant short (@media (max-height: 520px));
+
+@theme {
+  --font-sans: "Oswald", "Arial Narrow", sans-serif;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  font-weight: 300;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.logo {
+  font-family: "Cormorant Garamond", Georgia, serif;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-shadow: 0 0 30px rgba(120, 0, 0, 0.55), 0 4px 3px #000;
+  animation: flicker 7s infinite;
+}
+
+@keyframes flicker {
+  0%, 100% { opacity: 1; }
+  92% { opacity: 1; }
+  93% { opacity: 0.35; }
+  94% { opacity: 0.95; }
+  96% { opacity: 0.55; }
+  97% { opacity: 1; }
+}
+
+.vignette {
+  background: radial-gradient(ellipse at center, transparent 50%, rgba(0, 0, 0, 0.8) 100%);
+}
+
+.film {
+  background:
+    repeating-linear-gradient(0deg, rgba(255, 255, 255, 0.022) 0 1px, transparent 1px 3px),
+    radial-gradient(ellipse at center, transparent 55%, rgba(0, 0, 0, 0.75) 100%);
+}
+
+.heartbeat {
+  animation: beat 1s infinite;
+}
+
+@keyframes beat {
+  0%, 100% { filter: opacity(0.6); }
+  15% { filter: opacity(1); }
+  30% { filter: opacity(0.7); }
+  45% { filter: opacity(0.95); }
+}
