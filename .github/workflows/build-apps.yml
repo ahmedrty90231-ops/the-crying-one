@@ -1,0 +1,47 @@
+name: Build EXE and APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - run: node -e "const fs=require('fs'),path=require('path');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).forEach(e=>{const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(/\.(ts|tsx|js|jsx|html|css)$/.test(e.name)){const s=fs.readFileSync(p,'utf8');const n=s.replace(/(['\"\`])\/(models|sounds)\//g,'$1./$2/');if(n!==s)fs.writeFileSync(p,n);}});walk('src');if(fs.existsSync('index.html')){const h=fs.readFileSync('index.html','utf8');fs.writeFileSync('index.html',h.replace(/(['\"\`])\/(models|sounds)\//g,'$1./$2/'));}"
+      - run: npx vite build --base=./
+      - run: node -e "const fs=require('fs');fs.mkdirSync('electron',{recursive:true});fs.writeFileSync('electron/main.cjs',\"const {app,BrowserWindow,session}=require('electron');const path=require('path');app.whenReady().then(()=>{session.defaultSession.setPermissionRequestHandler((w,p,cb)=>cb(true));const win=new BrowserWindow({fullscreen:true,autoHideMenuBar:true,webPreferences:{nodeIntegration:false,contextIsolation:true}});win.loadFile(path.join(__dirname,'../dist/index.html'));});app.on('window-all-closed',()=>app.quit());\");const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));pkg.main='electron/main.cjs';pkg.build={appId:'com.thecryingone.game',productName:'TheCryingOne',directories:{output:'release'},files:['dist/**/*','electron/**/*'],win:{target:'portable'}};fs.writeFileSync('package.json',JSON.stringify(pkg,null,2));"
+      - run: npm install -D electron electron-builder
+      - run: npx electron-builder --win portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TheCryingOne-Windows-EXE
+          path: release/*.exe
+
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm install
+      - run: node -e "const fs=require('fs'),path=require('path');const walk=d=>fs.readdirSync(d,{withFileTypes:true}).forEach(e=>{const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(/\.(ts|tsx|js|jsx|html|css)$/.test(e.name)){const s=fs.readFileSync(p,'utf8');const n=s.replace(/(['\"\`])\/(models|sounds)\//g,'$1./$2/');if(n!==s)fs.writeFileSync(p,n);}});walk('src');if(fs.existsSync('index.html')){const h=fs.readFileSync('index.html','utf8');fs.writeFileSync('index.html',h.replace(/(['\"\`])\/(models|sounds)\//g,'$1./$2/'));}"
+      - run: npx vite build --base=./
+      - run: npm install @capacitor/core @capacitor/cli @capacitor/android
+      - run: npx cap init "The Crying One" "com.thecryingone.game" --web-dir dist
+      - run: npx cap add android
+      - run: npx cap sync android
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TheCryingOne-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
