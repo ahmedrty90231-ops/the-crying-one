@@ -7,6 +7,7 @@ import type { Session } from "../game/net";
 import { isTouch } from "../game/settings";
 import { NOTES, formatTime, type HudState, type MatchConfig, type Settings } from "../game/types";
 import { cn } from "../utils/cn";
+import { GameComms } from "./Comms";
 import { Button, SettingsForm } from "./common";
 
 interface Props {
@@ -54,7 +55,8 @@ export default function GameView({ config, session, settings, onSettings, onExit
     }
     game.current = g;
     const esc = (e: KeyboardEvent) => {
-      if (e.code !== "Escape") return;
+      // Escape inside the chat input only closes the chat
+      if (e.code !== "Escape" || (e.target instanceof HTMLInputElement && e.target.type !== "range")) return;
       setPaused((p) => {
         g.setPaused(!p);
         return !p;
@@ -72,7 +74,8 @@ export default function GameView({ config, session, settings, onSettings, onExit
 
   useEffect(() => game.current?.applySettings(settings), [settings]);
 
-  const playing = hud?.phase === "play" && !hud.loading;
+  const playing = (hud?.phase === "play" || hud?.phase === "down") && !hud.loading;
+  const inMatch = !!hud && !hud.loading && (playing || hud.phase === "spectate");
 
   return (
     <div className="relative h-full w-full select-none overflow-hidden bg-black">
@@ -105,7 +108,7 @@ export default function GameView({ config, session, settings, onSettings, onExit
       {playing && isTouch && !paused && <TouchControls game={game} light={hud.light} hidden={hud.hidden} onPause={() => pause(true)} />}
 
       {playing && !isTouch && !hud.locked && !paused && (
-        <p className="pointer-events-none absolute left-1/2 top-[62%] -translate-x-1/2 text-xs uppercase tracking-[0.3em] text-stone-500">
+        <p className="pointer-events-none absolute inset-x-0 top-[66%] text-center text-xs uppercase tracking-[0.3em] text-stone-500">
           Кликните, чтобы захватить мышь
         </p>
       )}
@@ -123,7 +126,31 @@ export default function GameView({ config, session, settings, onSettings, onExit
         </button>
       )}
 
-      {paused && hud && hud.phase === "play" && (
+      {session && !failure && hud && !hud.loading && <GameComms session={session} game={game} active={inMatch && !paused} />}
+
+      {playing && hud.phase === "down" && (
+        <div className="pointer-events-none absolute inset-x-0 bottom-[30%] z-10 text-center">
+          <p className="logo text-4xl text-red-600">ВЫ РАНЕНЫ</p>
+          <p className="mt-1 text-sm uppercase tracking-widest text-stone-300">
+            Напарник может поднять вас{isTouch ? "" : " на E"} · {hud.downLeft} с
+          </p>
+        </div>
+      )}
+
+      {hud?.phase === "spectate" && !paused && (
+        <div className="absolute inset-x-0 bottom-6 z-10 flex flex-col items-center gap-2 px-4 text-center">
+          <p className="bg-black/60 px-4 py-1.5 text-sm uppercase tracking-widest text-stone-200">
+            Вы погибли · наблюдение: <span className="text-emerald-300">{hud.watching}</span>
+          </p>
+          <div className="flex gap-2">
+            <Button onClick={() => game.current?.nextSpectate()}>Следующий{!isTouch && " (Пробел)"}</Button>
+            <Button onClick={() => pause(true)}>Меню</Button>
+          </div>
+          {session?.isHost && <p className="text-xs text-amber-500/80">Вы хост: не выходите, пока напарники играют.</p>}
+        </div>
+      )}
+
+      {paused && hud && (hud.phase === "play" || hud.phase === "down" || hud.phase === "spectate") && (
         <Overlay>
           <h2 className="text-3xl font-bold uppercase tracking-[0.4em] text-stone-100">Пауза</h2>
           {session && (
@@ -151,18 +178,12 @@ export default function GameView({ config, session, settings, onSettings, onExit
           <p className="text-stone-400">
             Она перестала плакать. Время: {formatTime(hud.time)} · карты: {hud.keys}/5
           </p>
-          {session && hud.team.some((t) => t.alive) && (
-            <p className="text-sm text-stone-500">Напарники ещё живы: {hud.team.filter((t) => t.alive).map((t) => t.name).join(", ")}</p>
-          )}
           {!session && (
             <Button primary onClick={onRestart}>
               Попробовать снова
             </Button>
           )}
           <Button onClick={() => onExit()}>В меню</Button>
-          {session?.isHost && hud.team.some((t) => t.alive) && (
-            <p className="max-w-sm text-xs text-amber-500/80">Вы хост: не выходите, пока напарники играют, иначе матч прервётся.</p>
-          )}
         </Overlay>
       )}
 
@@ -226,8 +247,9 @@ function Hud({ hud }: { hud: HudState }) {
           Ключ-карты {hud.keys}/5 · {formatTime(hud.time)}
         </p>
         {hud.team.map((t, i) => (
-          <p key={i} className={cn("text-xs", t.alive ? "text-emerald-300/80" : "text-red-500 line-through")}>
+          <p key={i} className={cn("text-xs", t.status === "up" ? "text-emerald-300/80" : t.status === "down" ? "animate-pulse text-amber-400" : "text-red-500 line-through")}>
             {t.name}
+            {t.status === "down" && " — ранен"}
           </p>
         ))}
       </div>

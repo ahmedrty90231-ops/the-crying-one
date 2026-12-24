@@ -63,3 +63,14 @@ body,
   30% { filter: opacity(0.7); }
   45% { filter: opacity(0.95); }
 }
+
+/* incoming chat messages fade out on their own */
+.chat-toast {
+  animation: chat-toast 7s forwards;
+}
+
+@keyframes chat-toast {
+  0% { opacity: 0; transform: translateX(12px); }
+  4%, 85% { opacity: 1; transform: none; }
+  100% { opacity: 0; visibility: hidden; }
+}

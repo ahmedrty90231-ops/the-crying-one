@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, Copy, Gamepad2, LogIn, Plus, Settings as Cog, Skull, Trophy, User, Users } from "lucide-react";
+import { ArrowLeft, Check, Copy, Gamepad2, LogIn, Mic, Plus, Settings as Cog, Skull, Trophy, User, Users } from "lucide-react";
 import { startMenuScene } from "../game/menuScene";
 import { unlockAudio } from "../game/audio";
 import { createItems } from "../game/engine";
-import { MAX_PLAYERS, Session } from "../game/net";
+import { CODE_LENGTH, MAX_PLAYERS, Session, makeCode } from "../game/net";
 import { saveProfile } from "../game/settings";
 import { DIFFICULTY, type Difficulty, type Gender, type MatchConfig, type Profile, type Settings } from "../game/types";
 import { cn } from "../utils/cn";
+import { LobbyChat, MicButton, useMicKey, useSession } from "./Comms";
 import { Button, Modal, SettingsForm } from "./common";
 
 type Panel = "main" | "solo" | "net" | "lobby" | "leaders" | "settings" | "controls";
@@ -23,15 +24,18 @@ interface Props {
 export default function Menu({ settings, onSettings, profile, onProfile, notice, onPlay }: Props) {
   const [panel, setPanel] = useState<Panel>("main");
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState(notice);
   const [session, setSession] = useState<Session | null>(null);
-  const [, setVersion] = useState(0);
+  /** the room we are connecting to (or failed to connect to) */
+  const [pending, setPending] = useState<{ mode: "host" | "join"; code: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const bg = useRef<HTMLDivElement>(null);
   const handedOff = useRef(false);
   const sessionRef = useRef<Session | null>(null);
   const alive = useRef(true);
+  const attempt = useRef(0);
+  useSession(session);
+  useMicKey(session);
 
   useEffect(() => startMenuScene(bg.current!, settings.quality), [settings.quality]);
   useEffect(() => {
@@ -49,17 +53,18 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
   };
 
   const leave = () => {
+    attempt.current++; // forget a connection that is still in progress
     session?.destroy();
     sessionRef.current = null;
     setSession(null);
+    setPending(null);
+    setError("");
   };
 
   const attach = (s: Session) => {
-    if (!alive.current) return s.destroy();
     sessionRef.current = s;
     setSession(s);
-    setPanel("lobby");
-    s.onLobby = () => setVersion((v) => v + 1);
+    setPending(null);
     s.onStart = (config) => {
       handedOff.current = true;
       onPlay(config, s);
@@ -68,21 +73,26 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
       s.destroy();
       sessionRef.current = null;
       setSession(null);
+      setPending({ mode: "join", code: s.code });
       setError(reason);
-      setPanel("net");
     };
   };
 
-  const connect = async (fn: () => Promise<Session>) => {
-    void unlockAudio();
-    setBusy(true);
+  const connect = async (mode: "host" | "join", roomCode: string) => {
+    void unlockAudio()?.catch(() => {});
+    const id = ++attempt.current;
     setError("");
+    setPending({ mode, code: roomCode });
+    setPanel("lobby"); // the lobby opens at once and shows the progress
     try {
-      attach(await fn());
+      const s =
+        mode === "host"
+          ? await Session.host(profile.name, profile.gender, profile.difficulty, roomCode)
+          : await Session.join(roomCode, profile.name, profile.gender);
+      if (!alive.current || attempt.current !== id) return s.destroy();
+      attach(s);
     } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
+      if (alive.current && attempt.current === id) setError((e as Error).message);
     }
   };
 
@@ -90,6 +100,11 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
     void unlockAudio();
     setError("");
     setPanel(p);
+  };
+
+  const backToNet = () => {
+    leave();
+    open("net");
   };
 
   const characterPicker = (
@@ -190,57 +205,68 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
             </label>
             {characterPicker}
             {difficultyPicker(profile.difficulty, (difficulty) => set({ difficulty }))}
-            <Button primary className="w-full" disabled={busy} onClick={() => connect(() => Session.host(profile.name, profile.gender, profile.difficulty))}>
+            <Button primary className="w-full" onClick={() => connect("host", makeCode())}>
               <Plus size={16} /> Создать комнату
             </Button>
-            <div className="flex gap-2">
+            <form
+              className="flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (code.length === CODE_LENGTH) void connect("join", code);
+                else setError(`Код комнаты состоит из ${CODE_LENGTH} символов.`);
+              }}
+            >
               <input
                 value={code}
                 placeholder="КОД"
-                maxLength={5}
+                maxLength={CODE_LENGTH}
+                aria-label="Код комнаты"
                 onChange={(e) => setCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ""))}
-                className="min-w-0 flex-1 border border-white/15 bg-black px-3 text-center text-xl tracking-[0.5em] text-stone-100 outline-none focus:border-red-700"
+                className="min-w-0 flex-1 border border-white/15 bg-black px-3 text-center text-xl tracking-[0.4em] text-stone-100 outline-none focus:border-red-700"
               />
-              <Button disabled={busy || code.length < 5} onClick={() => connect(() => Session.join(code, profile.name, profile.gender))}>
+              <button type="submit" className="border border-white/15 bg-black/60 px-5 py-3 text-sm font-medium uppercase tracking-[0.2em] text-stone-300 hover:border-white/50 hover:text-white">
                 Войти
-              </Button>
-            </div>
-            {busy && <p className="animate-pulse text-sm text-stone-400">Соединение…</p>}
-            {error && <p className="text-sm text-red-400">{error}</p>}
+              </button>
+            </form>
+            {error && <p className="text-sm text-red-500">{error}</p>}
           </div>
         </Modal>
       )}
 
-      {panel === "lobby" && session && (
-        <Modal
-          title="Комната"
-          onClose={() => {
-            leave();
-            open("net");
-          }}
-        >
-          <div className="space-y-5">
+      {panel === "lobby" && (session || pending) && (
+        <Modal title="Комната" onClose={backToNet}>
+          <div className="space-y-4">
             <div className="text-center">
               <p className="text-xs uppercase tracking-[0.3em] text-stone-500">Код комнаты — отправьте друзьям</p>
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(session.code);
+                  void navigator.clipboard?.writeText(session?.code ?? pending!.code).catch(() => {});
                   setCopied(true);
                   setTimeout(() => setCopied(false), 1500);
                 }}
-                className="mt-1 inline-flex items-center gap-3 text-4xl font-bold tracking-[0.35em] text-red-500"
+                className="mt-1 inline-flex select-text items-center gap-3 text-4xl font-bold tracking-[0.3em] text-red-500"
               >
-                {session.code}
+                <span data-testid="room-code">{session?.code ?? pending!.code}</span>
                 {copied ? <Check size={22} /> : <Copy size={22} className="text-stone-500" />}
               </button>
             </div>
+
+            {!session && !error && <p className="animate-pulse text-center text-sm uppercase tracking-widest text-amber-400">Подключение…</p>}
+            {error && (
+              <p role="alert" className="border border-red-800 bg-red-950/40 px-3 py-2 text-center text-sm text-red-500">
+                {error}
+              </p>
+            )}
+            {session?.warning && <p className="text-center text-sm text-red-500">{session.warning}</p>}
+
             <ul className="space-y-1">
-              {Array.from({ length: MAX_PLAYERS }, (_, i) => session.players[i]).map((p, i) => (
-                <li key={p?.id ?? i} className={cn("flex items-center justify-between border border-white/5 px-3 py-2", p ? "bg-white/5" : "opacity-30")}>
+              {Array.from({ length: MAX_PLAYERS }, (_, i) => session?.players[i]).map((p, i) => (
+                <li key={p?.id ?? i} className={cn("flex items-center justify-between border border-white/5 px-3 py-1.5", p ? "bg-white/5" : "opacity-30")}>
                   <span className="flex items-center gap-2 text-stone-200">
                     <User size={15} />
                     {p ? p.name : "Свободное место"}
+                    {p?.mic && <Mic size={14} className="text-emerald-400" />}
                   </span>
                   {p && (
                     <span className="text-xs uppercase tracking-widest text-stone-500">
@@ -251,34 +277,45 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
                 </li>
               ))}
             </ul>
-            {difficultyPicker(
-              session.difficulty,
-              (difficulty) => {
-                session.difficulty = difficulty;
-                set({ difficulty });
-                session.syncLobby();
-              },
-              !session.isHost,
-            )}
-            {session.isHost ? (
+
+            {session &&
+              difficultyPicker(
+                session.difficulty,
+                (difficulty) => {
+                  session.difficulty = difficulty;
+                  set({ difficulty });
+                  session.syncLobby();
+                },
+                !session.isHost,
+              )}
+
+            {(session ? session.isHost : pending!.mode === "host") ? (
               <Button
                 primary
                 className="w-full py-4 text-base"
-                onClick={() => session.start({ difficulty: session.difficulty, items: createItems(), players: session.players })}
+                disabled={!session}
+                onClick={() => session?.start({ difficulty: session.difficulty, items: createItems(), players: session.players })}
               >
-                Начать ({session.players.length}/{MAX_PLAYERS})
+                {session ? `Начать игру (${session.players.length}/${MAX_PLAYERS})` : error ? "Начать игру" : "Подключение…"}
               </Button>
             ) : (
-              <p className="animate-pulse text-center text-sm uppercase tracking-widest text-stone-400">Ждём, пока хост начнёт игру…</p>
+              session && <p className="animate-pulse text-center text-sm uppercase tracking-widest text-stone-400">Ждём, пока хост начнёт игру…</p>
             )}
-            <Button
-              className="w-full"
-              onClick={() => {
-                leave();
-                open("net");
-              }}
-            >
-              <ArrowLeft size={15} /> Покинуть комнату
+
+            {session && (
+              <>
+                <MicButton session={session} />
+                <LobbyChat session={session} />
+              </>
+            )}
+
+            {!session && error && (
+              <Button primary className="w-full" onClick={() => connect(pending!.mode, pending!.mode === "host" ? makeCode() : pending!.code)}>
+                Повторить
+              </Button>
+            )}
+            <Button className="w-full" onClick={backToNet}>
+              <ArrowLeft size={15} /> {session ? "Покинуть комнату" : "Назад"}
             </Button>
           </div>
         </Modal>
@@ -310,6 +347,8 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
                 ["Shift", "Бег"],
                 ["E", "Дверь, предмет, шкаф"],
                 ["F", "Фонарик"],
+                ["Enter", "Чат (сетевая игра)"],
+                ["M", "Микрофон (сетевая игра)"],
                 ["Esc", "Пауза"],
               ].map(([k, v]) => (
                 <p key={k} className="flex justify-between border-b border-white/5 py-1.5">

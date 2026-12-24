@@ -19,6 +19,9 @@ import { World, makeCone } from "./world";
 
 const EYE = 1.64;
 const RADIUS = 0.32;
+const NET_STEP = 50; // ms
+const BLEEDOUT = 45;
+const REVIVE_TIME = 3;
 const SOLIDS: Box[] = [...WALL_BOXES, ...PROP_BOXES];
 
 export function createItems(): ItemSpawn[] {
@@ -136,6 +139,12 @@ export class Game {
   private phase: HudState["phase"] = "play";
   private screamT = 0;
   private screamDir = new THREE.Vector3(0, 0, -1);
+  private downT = 0;
+  private grace = 0;
+  private reviving: { id: string; t: number } | null = null;
+  private watchId = "";
+  private typing = false;
+  private ticker?: Worker;
 
   private flashlight = new THREE.SpotLight(0xfff0d6, 0, 20, 0.47, 0.6, 1.25);
   private fill = new THREE.PointLight(0xcfd8ff, 0.12, 2.2, 1.5);
@@ -157,10 +166,9 @@ export class Game {
   private note = -1;
 
   private raf = 0;
-  private bgTimer = 0;
   private last = performance.now();
   private hudT = 0;
-  private netT = 0;
+  private netAt = 0;
   private snapSilence = -1; // armed by the first snapshot
   private loading = true;
   private disposed = false;
@@ -236,7 +244,7 @@ export class Game {
       this.scene.add(actor.root);
       this.remotes.set(p.id, {
         actor,
-        state: { id: p.id, x: s.x, z: s.z, yaw: 0, pitch: 0, light: true, locker: -1, move: 0, alive: false },
+        state: { id: p.id, x: s.x, z: s.z, yaw: 0, pitch: 0, light: true, locker: -1, move: 0, alive: false, down: false },
         seen: false,
         silence: 0,
         x: s.x,
@@ -276,9 +284,15 @@ export class Game {
 
     this.raf = requestAnimationFrame(this.frame);
     // keep the host simulation alive when its tab is in the background
-    this.bgTimer = window.setInterval(() => {
-      if (document.hidden && net) this.tick(false);
-    }, 50);
+    // (timers of a worker are not throttled the way page timers are)
+    if (net) {
+      const url = URL.createObjectURL(new Blob(["setInterval(()=>postMessage(0),50)"], { type: "text/javascript" }));
+      this.ticker = new Worker(url);
+      URL.revokeObjectURL(url);
+      this.ticker.onmessage = () => {
+        if (document.hidden && !this.disposed) this.tick(false);
+      };
+    }
   }
 
   /* ---------------- input ---------------- */
@@ -289,9 +303,10 @@ export class Game {
       this.cleanup.push(() => t.removeEventListener(type, fn as EventListener));
     };
     on(window, "keydown", (e) => {
-      if (this.paused) return;
+      if (this.paused || this.typing || e.target instanceof HTMLInputElement) return;
       this.keysDown.add(e.code);
       if (e.repeat) return;
+      if (e.code === "Space") this.nextSpectate();
       if (e.code === "KeyE") this.interact();
       if (e.code === "KeyF") this.toggleLight();
     });
@@ -299,7 +314,8 @@ export class Game {
     on(window, "blur", () => this.keysDown.clear());
     on(window, "resize", () => this.resize());
     on(this.el, "pointerdown", (e) => {
-      if (e.pointerType !== "mouse" || this.phase !== "play") return;
+      if (this.phase === "spectate") return this.nextSpectate();
+      if (e.pointerType !== "mouse" || (this.phase !== "play" && this.phase !== "down")) return;
       this.requestLock();
       this.dragging = { id: e.pointerId, x: e.clientX, y: e.clientY };
     });
@@ -317,7 +333,7 @@ export class Game {
     on(document, "pointerlockchange" as keyof WindowEventMap, () => {
       const locked = document.pointerLockElement === this.el;
       if (locked) this.hadLock = true;
-      else if (this.hadLock && this.phase === "play") {
+      else if (this.hadLock && (this.phase === "play" || this.phase === "down") && !this.typing) {
         this.hadLock = false;
         this.opts.onPointerLost();
       }
@@ -334,7 +350,7 @@ export class Game {
   }
 
   look(dx: number, dy: number) {
-    if (this.phase !== "play") return;
+    if (this.phase !== "play" && this.phase !== "down") return;
     const k = 0.0022 * this.opts.settings.sensitivity;
     this.yaw -= dx * k;
     this.pitch = THREE.MathUtils.clamp(this.pitch - dy * k, -1.35, 1.35);
@@ -375,6 +391,12 @@ export class Game {
     }
   }
 
+  /** true while the chat input is open: the keyboard belongs to the chat */
+  setTyping(v: boolean) {
+    this.typing = v;
+    if (v) this.keysDown.clear();
+  }
+
   applySettings(s: Settings) {
     this.opts.settings = s;
     this.audio.setVolume(s.volume);
@@ -400,9 +422,11 @@ export class Game {
         else if (msg.t === "door") this.hostDoor(msg.id, r.state.x, r.state.z);
         else if (msg.t === "pickup") this.hostPickup(msg.id, from);
         else if (msg.t === "exit") this.hostExit();
+        else if (msg.t === "revive") this.hostRevive(msg.id, from);
       } else if (msg.t === "snap") this.applySnapshot(msg);
       else if (msg.t === "granted") this.applyItem(msg.id);
       else if (msg.t === "hit") this.takeHit();
+      else if (msg.t === "revived") this.revive();
       else if (msg.t === "toast") this.say(msg.text);
     };
     net.onLeave = (id) => {
@@ -431,6 +455,7 @@ export class Game {
       locker: this.locker,
       move: this.move,
       alive: this.phase === "play",
+      down: this.phase === "down",
     };
   }
 
@@ -444,7 +469,7 @@ export class Game {
       const r = this.remotes.get(p.id);
       if (r) {
         r.state = p;
-        r.seen ||= p.alive;
+        r.seen ||= p.alive || p.down;
       }
     }
     for (const [id, r] of this.remotes)
@@ -474,7 +499,7 @@ export class Game {
     if (!d || Math.hypot(d.x - px, d.z - pz) > 3) return;
     const open = !this.doorsOpen[id];
     if (!open) {
-      const inWay = [this.monsterState, ...this.allStates()].some(
+      const inWay = [this.monsterState, ...this.allStates().filter((p) => p.alive || p.down)].some(
         (p) => Math.abs(p.x - d.x) < (d.alongX ? 0.95 : 0.45) && Math.abs(p.z - d.z) < (d.alongX ? 0.45 : 0.95),
       );
       if (inWay) return;
@@ -537,7 +562,8 @@ export class Game {
   /* ---------------- damage & screamer ---------------- */
 
   private takeHit() {
-    if (this.phase !== "play") return;
+    if (this.phase !== "play" || this.grace > 0) return;
+    this.reviving = null;
     this.hp -= DIFFICULTY[this.opts.config.difficulty].damage;
     this.hurt = 1;
     this.shake = 1;
@@ -605,10 +631,120 @@ export class Game {
     this.renderer.toneMappingExposure = 1.1;
     this.hurt = Math.sin(t * 17) > 0.4 ? 0.55 : 0.1;
     if (t > 3.7) {
-      this.phase = this.won ? "won" : "dead";
-      this.screamLight.intensity = 0;
-      this.hurt = 0;
+      this.restoreView();
+      if (this.won) this.phase = "won";
+      else if (this.opts.net && this.someoneStanding()) this.goDown();
+      else this.die();
     }
+  }
+
+  /** undo everything the screamer changed */
+  private restoreView() {
+    this.screamLight.intensity = 0;
+    this.screamMonster.root.visible = false;
+    this.monster.root.visible = true;
+    this.flashlight.position.set(0.16, -0.14, -0.05);
+    this.hurt = 0;
+  }
+
+  private someoneStanding() {
+    return [...this.remotes.values()].some((r) => !r.seen || r.state.alive);
+  }
+
+  /* ---------------- wounded / spectator (network only) ---------------- */
+
+  private goDown() {
+    this.phase = "down";
+    this.downT = BLEEDOUT;
+    this.pitch = 0;
+    this.locker = -1;
+    this.audio.resume();
+    this.say("Вы ранены! Ждите, пока напарник поднимет вас", 5);
+    this.opts.net?.send({ t: "state", state: this.selfState() });
+  }
+
+  private die() {
+    this.reviving = null;
+    this.move = 0;
+    this.locker = -1;
+    this.torch.visible = this.cone.visible = this.dust.visible = false;
+    document.exitPointerLock?.();
+    if (this.opts.net && this.someoneStanding()) {
+      this.phase = "spectate";
+      this.watchId = "";
+      this.audio.resume();
+    } else {
+      this.phase = "dead";
+      this.audio.quiet();
+    }
+  }
+
+  private updateDown(dt: number) {
+    this.downT -= dt;
+    if (this.downT <= 0 || !this.someoneStanding()) return this.die();
+    this.camera.position.set(this.pos.x, 0.42, this.pos.z);
+    this.camera.rotation.set(this.pitch, this.yaw, 0.3);
+    this.torch.visible = true;
+    this.torch.position.set(0.23, -0.2, -0.42);
+  }
+
+  private updateSpectator(dt: number) {
+    const standing = [...this.remotes.entries()].filter(([, r]) => !r.seen || r.state.alive);
+    if (!standing.length) return this.die();
+    const [id, r] = standing.find(([id]) => id === this.watchId) ?? standing[0];
+    this.watchId = id;
+    const s = r.state;
+    this.pos.set(r.x, 0, r.z);
+    this.camera.position.set(r.x, s.locker >= 0 ? 1.56 : EYE, r.z);
+    const k = Math.min(1, dt * 10);
+    this.pitch += (s.pitch - this.pitch) * k;
+    this.camera.rotation.set(this.pitch, r.yaw, 0);
+    this.flashlight.intensity = s.light ? 30 : 0;
+    this.cone.visible = s.light;
+    this.renderer.toneMappingExposure = s.locker >= 0 ? 2.8 : 1.15;
+  }
+
+  nextSpectate() {
+    if (this.phase !== "spectate") return;
+    const ids = [...this.remotes.entries()].filter(([, r]) => !r.seen || r.state.alive).map(([id]) => id);
+    if (ids.length) this.watchId = ids[(ids.indexOf(this.watchId) + 1) % ids.length];
+  }
+
+  private hostRevive(targetId: string, byId: string) {
+    const states = this.allStates();
+    const target = states.find((p) => p.id === targetId);
+    const by = states.find((p) => p.id === byId);
+    if (!target?.down || !by?.alive || Math.hypot(target.x - by.x, target.z - by.z) > 3) return;
+    if (targetId === this.selfId) this.revive();
+    else this.opts.net?.sendTo(targetId, { t: "revived" });
+    this.announce(`${this.nameOf(byId)} поднимает на ноги: ${this.nameOf(targetId)}`);
+  }
+
+  private revive() {
+    if (this.phase !== "down") return;
+    this.phase = "play";
+    this.hp = 50;
+    this.grace = 4;
+    this.say("Вас подняли! Бегите!");
+  }
+
+  private nameOf(id: string) {
+    return this.opts.config.players.find((p) => p.id === id)?.name ?? "Игрок";
+  }
+
+  private updateRevive(dt: number) {
+    if (!this.reviving) return;
+    const r = this.remotes.get(this.reviving.id);
+    if (!r?.state.down || Math.hypot(r.x - this.pos.x, r.z - this.pos.z) > 2.2 || this.locker >= 0) {
+      this.reviving = null;
+      return;
+    }
+    this.reviving.t += dt;
+    if (this.reviving.t < REVIVE_TIME) return;
+    const id = this.reviving.id;
+    this.reviving = null;
+    if (this.isHost) this.hostRevive(id, this.selfId);
+    else this.opts.net?.send({ t: "revive", id });
   }
 
   /* ---------------- local player ---------------- */
@@ -706,7 +842,7 @@ export class Game {
       const d = Math.hypot(dx, dz);
       if (d > reach) return;
       const facing = d > 0.01 ? (dx * fx + dz * fz) / d : 1;
-      if (facing < 0.55) return;
+      if (facing < 0.55 && !(bias <= -3 && d < 1.2)) return;
       const score = d - facing + bias;
       if (score < best) {
         best = score;
@@ -714,6 +850,13 @@ export class Game {
         this.action = fn;
       }
     };
+    for (const [id, r] of this.remotes) {
+      if (!r.state.down || !lineOfSight(this.pos.x, this.pos.z, r.x, r.z, this.doorsOpen)) continue;
+      const progress = this.reviving?.id === id ? Math.min(100, Math.round((this.reviving.t / REVIVE_TIME) * 100)) : -1;
+      consider(r.x, r.z, 2, -3, progress >= 0 ? `Поднимаем… ${progress}% — не отходите` : `Поднять: ${this.nameOf(id)}`, () => {
+        if (this.reviving?.id !== id) this.reviving = { id, t: 0 };
+      });
+    }
     const names = { key: "Взять ключ-карту", battery: "Взять батарейку", energy: "Выпить энергетик", note: "Прочитать записку" };
     for (const it of this.world.items) {
       if (this.taken.has(it.spawn.id)) continue;
@@ -769,8 +912,13 @@ export class Game {
       if (render) this.draw();
       return;
     }
-    if (this.phase === "play") this.updatePlayer(dt);
-    else if (this.phase === "screamer") this.updateScreamer(dt);
+    this.grace = Math.max(0, this.grace - dt);
+    if (this.phase === "play") {
+      this.updatePlayer(dt);
+      this.updateRevive(dt);
+    } else if (this.phase === "screamer") this.updateScreamer(dt);
+    else if (this.phase === "down") this.updateDown(dt);
+    else if (this.phase === "spectate") this.updateSpectator(dt);
 
     if (this.isHost && !this.won) {
       this.time += dt;
@@ -804,9 +952,9 @@ export class Game {
       }
 
     // network out
-    this.netT += dt;
-    if (net && this.netT >= 1 / 15) {
-      this.netT = 0;
+    // paced by the clock, not by frames: 20 updates per second at any frame rate
+    if (net && now >= this.netAt - 2) {
+      this.netAt = Math.max(this.netAt + NET_STEP, now);
       if (this.isHost)
         net.broadcast({
           t: "snap",
@@ -830,7 +978,7 @@ export class Game {
     m.rotation.y += Math.atan2(Math.sin(ms.yaw - m.rotation.y), Math.cos(ms.yaw - m.rotation.y)) * a;
     this.monster.update(dt, this.won ? "idle" : ms.anim);
 
-    for (const r of this.remotes.values()) {
+    for (const [id, r] of this.remotes) {
       const s = r.state;
       const b = Math.min(1, dt * 12);
       r.x += (s.x - r.x) * b;
@@ -838,11 +986,12 @@ export class Game {
       r.yaw += Math.atan2(Math.sin(s.yaw - r.yaw), Math.cos(s.yaw - r.yaw)) * b;
       r.actor.root.position.set(r.x, 0, r.z);
       r.actor.root.rotation.y = r.yaw + Math.PI;
-      r.actor.update(dt, s.move, s.light, s.pitch, s.locker >= 0 || !s.alive);
+      const hidden = s.locker >= 0 || (r.seen && !s.alive && !s.down) || (this.phase === "spectate" && id === this.watchId);
+      r.actor.update(dt, s.move, s.light, s.pitch, hidden, s.down);
     }
 
     const dist = Math.hypot(ms.x - this.pos.x, ms.z - this.pos.z);
-    if (this.phase === "play") {
+    if (this.phase === "play" || this.phase === "down") {
       // the Crying One disturbs the flashlight
       let power = this.lightOn && this.locker < 0 ? 1 : 0;
       if (power && dist < 6 && Math.random() < 0.08 + (6 - dist) * 0.07) power = Math.random() * 0.25;
@@ -853,6 +1002,8 @@ export class Game {
       this.cone.visible = this.dust.visible = power > 0.2;
       const moveAnim = ms.anim === "run" ? 2 : ms.anim === "walk" ? 1 : 0;
       this.audio.update(dist, this.move, moveAnim, this.boost > 0);
+    } else if (this.phase === "spectate") {
+      this.audio.update(dist, 0, ms.anim === "run" ? 2 : ms.anim === "walk" ? 1 : 0, false);
     } else if (this.phase !== "screamer") {
       this.flashlight.intensity = this.phase === "won" ? 20 : 0;
       this.cone.visible = this.dust.visible = false;
@@ -899,9 +1050,11 @@ export class Game {
       phase: this.phase,
       time: this.time,
       locked: document.pointerLockElement === this.el,
+      downLeft: this.phase === "down" ? Math.ceil(this.downT) : 0,
+      watching: this.phase === "spectate" && this.watchId ? this.nameOf(this.watchId) : "",
       team: [...this.remotes.entries()].map(([id, r]) => ({
-        name: this.opts.config.players.find((p) => p.id === id)?.name ?? "?",
-        alive: !r.seen || r.state.alive,
+        name: this.nameOf(id),
+        status: !r.seen || r.state.alive ? "up" : r.state.down ? "down" : "dead",
       })),
     });
   }
@@ -909,7 +1062,7 @@ export class Game {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
-    clearInterval(this.bgTimer);
+    this.ticker?.terminate();
     this.cleanup.forEach((f) => f());
     if (document.pointerLockElement === this.el) document.exitPointerLock();
     this.audio.dispose();

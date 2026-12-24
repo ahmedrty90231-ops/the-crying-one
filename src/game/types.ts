@@ -18,6 +18,7 @@ export interface LobbyPlayer {
   id: string;
   name: string;
   gender: Gender;
+  mic?: boolean;
 }
 
 export type ItemKind = "key" | "battery" | "energy" | "note";
@@ -46,7 +47,8 @@ export interface PlayerState {
   light: boolean;
   locker: number; // -1 when not hiding
   move: number; // 0 idle, 1 walk, 2 run
-  alive: boolean;
+  alive: boolean; // standing and can be attacked
+  down: boolean; // wounded, waits for a teammate
 }
 
 export interface MonsterState {
@@ -69,10 +71,12 @@ export interface HudState {
   hidden: boolean;
   danger: number;
   hurt: number;
-  phase: "play" | "screamer" | "dead" | "won";
+  phase: "play" | "screamer" | "down" | "spectate" | "dead" | "won";
   time: number;
   locked: boolean;
-  team: { name: string; alive: boolean }[];
+  downLeft: number;
+  watching: string;
+  team: { name: string; status: "up" | "down" | "dead" }[];
 }
 
 export const DIFFICULTY: Record<

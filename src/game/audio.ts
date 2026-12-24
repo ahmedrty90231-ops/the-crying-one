@@ -182,6 +182,16 @@ export class GameAudio {
     if (this.ambient.isPlaying) this.ambient.setVolume(0.15);
   }
 
+  /** restart the loops stopped by quiet() */
+  resume() {
+    for (const a of [this.heart, this.steps, this.cry, this.monsterSteps])
+      if (!a.isPlaying && a.buffer) {
+        a.setVolume(0);
+        a.play();
+      }
+    if (this.ambient.isPlaying) this.ambient.setVolume(0.45);
+  }
+
   setVolume(v: number) {
     this.listener.setMasterVolume(v);
   }

@@ -300,6 +300,7 @@ export class PlayerActor {
   private body = new THREE.Group();
   private lamp = new THREE.Group();
   private tag?: THREE.Sprite;
+  private woundTag?: THREE.Sprite;
   private bones: Record<string, THREE.Bone> = {};
   private rest = new Map<THREE.Bone, THREE.Quaternion>();
   private morphs: THREE.Mesh[] = [];
@@ -329,6 +330,17 @@ export class PlayerActor {
       this.tag.scale.set(0.8, 0.2, 1);
       this.tag.position.y = 2.1;
       this.root.add(this.tag);
+      this.woundTag = new THREE.Sprite(
+        new THREE.SpriteMaterial({
+          map: textSprite("РАНЕН", { color: "#ff6a5a", bg: "rgba(0,0,0,0.65)" }),
+          transparent: true,
+          depthWrite: false,
+        }),
+      );
+      this.woundTag.scale.set(0.8, 0.2, 1);
+      this.woundTag.position.y = 0.95;
+      this.woundTag.visible = false;
+      this.root.add(this.woundTag);
     }
     const fb = this.fallback(gender);
     this.body.add(fb);
@@ -409,13 +421,22 @@ export class PlayerActor {
     b.quaternion.copy(q);
   }
 
-  update(dt: number, move: number, lightOn: boolean, pitch: number, hidden: boolean) {
+  update(dt: number, move: number, lightOn: boolean, pitch: number, hidden: boolean, down = false) {
     this.root.visible = !hidden;
+    // wounded: the body lies on its back, centred on the player position
+    this.body.rotation.x = down ? -Math.PI / 2 : 0;
+    this.body.position.z = down ? 0.9 : 0;
+    if (this.woundTag) this.woundTag.visible = down;
+    if (this.tag) this.tag.position.y = down ? 0.72 : 2.1;
+    if (down) {
+      move = 0;
+      lightOn = false;
+    }
     this.phase += dt * (move === 2 ? 11 : 7);
     this.weight = THREE.MathUtils.damp(this.weight, move === 2 ? 1 : move === 1 ? 0.6 : 0, 9, dt);
     const w = this.weight;
     const stride = Math.sin(this.phase) * w;
-    this.body.position.y = Math.abs(Math.cos(this.phase)) * w * 0.035;
+    this.body.position.y = down ? 0.2 : Math.abs(Math.cos(this.phase)) * w * 0.035;
     this.morphs.forEach((m) => {
       if (m.morphTargetInfluences) m.morphTargetInfluences[0] = stride;
     });
@@ -445,6 +466,8 @@ export class PlayerActor {
     this.root.removeFromParent();
     this.tag?.material.map?.dispose();
     this.tag?.material.dispose();
+    this.woundTag?.material.map?.dispose();
+    this.woundTag?.material.dispose();
     this.light.dispose();
   }
 }
