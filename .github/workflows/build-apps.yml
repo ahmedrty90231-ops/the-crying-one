@@ -1,0 +1,232 @@
+name: Build EXE and APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build bloody background icon.png (1024x1024)
+        shell: bash
+        run: |
+          if [ -f "public/icon.png" ]; then
+            pip install --quiet pillow numpy
+            python - << 'PYEOF'
+          import numpy as np
+          from PIL import Image, ImageFilter
+
+          src = Image.open("public/icon.png").convert("RGB")
+          w, h = src.size
+          size = 1024
+
+          yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+          dist = np.sqrt(((xx - size * 0.5) / (size * 0.52)) ** 2 + ((yy - size * 0.48) / (size * 0.52)) ** 2)
+          glow = np.clip(1.0 - dist * 0.88, 0.0, 1.0) ** 1.4
+
+          rng = np.random.default_rng(7)
+          mist_small = Image.fromarray(rng.integers(90, 210, (48, 48), dtype=np.uint8)).resize((size, size), Image.BICUBIC)
+          mist = np.asarray(mist_small, dtype=np.float32) / 255.0
+
+          bg = np.zeros((size, size, 3), dtype=np.uint8)
+          bg[:, :, 0] = np.clip((28 + 155 * glow) * (0.6 + 0.55 * mist), 0, 255).astype(np.uint8)
+          bg[:, :, 1] = np.clip((2 + 12 * (glow ** 2)) * (0.55 + 0.45 * mist), 0, 255).astype(np.uint8)
+          bg[:, :, 2] = np.clip((4 + 16 * (glow ** 2)) * (0.55 + 0.45 * mist), 0, 255).astype(np.uint8)
+          canvas = Image.fromarray(bg, mode="RGB")
+
+          target_h = int(size * 0.80)
+          target_w = int(target_h * (w / h))
+          fg = src.resize((target_w, target_h), Image.BICUBIC).filter(ImageFilter.MedianFilter(size=3))
+          arr = np.asarray(fg, dtype=np.float32)
+          luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+          alpha = np.clip((luma - 10.0) / 14.0, 0.0, 1.0)
+          alpha_img = Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3))
+
+          x0 = (size - target_w) // 2
+          y0 = size - target_h
+          canvas.paste(fg, (x0, y0), alpha_img)
+          canvas.save("public/icon.png")
+          PYEOF
+          fi
+      - run: npm install
+      - name: Patch asset paths and prepare Electron with icon
+        shell: bash
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          function patchFile(filePath) {
+            const content = fs.readFileSync(filePath, 'utf8');
+            const updated = content
+              .replaceAll('"/models/', '"./models/')
+              .replaceAll("'/models/", "'./models/")
+              .replaceAll('`/models/', '`./models/')
+              .replaceAll('"/sounds/', '"./sounds/')
+              .replaceAll("'/sounds/", "'./sounds/")
+              .replaceAll('`/sounds/', '`./sounds/');
+            if (updated !== content) fs.writeFileSync(filePath, updated);
+          }
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else if (/\.(ts|tsx|js|jsx|html|css)$/.test(entry.name)) patchFile(full);
+            }
+          }
+
+          if (fs.existsSync('src')) walk('src');
+          if (fs.existsSync('index.html')) patchFile('index.html');
+
+          fs.mkdirSync('electron', { recursive: true });
+          const hasIcon = fs.existsSync('public/icon.png');
+          fs.writeFileSync(
+            'electron/main.cjs',
+            [
+              "const { app, BrowserWindow, session } = require('electron');",
+              "const path = require('path');",
+              "app.whenReady().then(() => {",
+              "  session.defaultSession.setPermissionRequestHandler((_w, _p, cb) => cb(true));",
+              "  const win = new BrowserWindow({",
+              "    fullscreen: true,",
+              "    autoHideMenuBar: true,",
+              hasIcon ? "    icon: path.join(__dirname, '../dist/icon.png')," : "",
+              "    webPreferences: { nodeIntegration: false, contextIsolation: true }",
+              "  });",
+              "  win.loadFile(path.join(__dirname, '../dist/index.html'));",
+              "});",
+              "app.on('window-all-closed', () => app.quit());"
+            ].filter(Boolean).join('\n')
+          );
+
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          pkg.main = 'electron/main.cjs';
+          pkg.build = {
+            appId: 'com.thecryingone.game',
+            productName: 'TheCryingOne',
+            directories: { output: 'release' },
+            files: ['dist/**/*', 'electron/**/*'],
+            win: Object.assign({ target: 'portable' }, hasIcon ? { icon: 'public/icon.png' } : {})
+          };
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2));
+          EOF
+      - run: npx vite build --base=./
+      - run: npm install -D electron electron-builder
+      - run: npx electron-builder --win portable
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TheCryingOne-Windows-EXE
+          path: release/*.exe
+
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build bloody background icon.png (1024x1024)
+        shell: bash
+        run: |
+          if [ -f "public/icon.png" ]; then
+            pip install --quiet pillow numpy
+            python - << 'PYEOF'
+          import numpy as np
+          from PIL import Image, ImageFilter
+
+          src = Image.open("public/icon.png").convert("RGB")
+          w, h = src.size
+          size = 1024
+
+          yy, xx = np.mgrid[0:size, 0:size].astype(np.float32)
+          dist = np.sqrt(((xx - size * 0.5) / (size * 0.52)) ** 2 + ((yy - size * 0.48) / (size * 0.52)) ** 2)
+          glow = np.clip(1.0 - dist * 0.88, 0.0, 1.0) ** 1.4
+
+          rng = np.random.default_rng(7)
+          mist_small = Image.fromarray(rng.integers(90, 210, (48, 48), dtype=np.uint8)).resize((size, size), Image.BICUBIC)
+          mist = np.asarray(mist_small, dtype=np.float32) / 255.0
+
+          bg = np.zeros((size, size, 3), dtype=np.uint8)
+          bg[:, :, 0] = np.clip((28 + 155 * glow) * (0.6 + 0.55 * mist), 0, 255).astype(np.uint8)
+          bg[:, :, 1] = np.clip((2 + 12 * (glow ** 2)) * (0.55 + 0.45 * mist), 0, 255).astype(np.uint8)
+          bg[:, :, 2] = np.clip((4 + 16 * (glow ** 2)) * (0.55 + 0.45 * mist), 0, 255).astype(np.uint8)
+          canvas = Image.fromarray(bg, mode="RGB")
+
+          target_h = int(size * 0.80)
+          target_w = int(target_h * (w / h))
+          fg = src.resize((target_w, target_h), Image.BICUBIC).filter(ImageFilter.MedianFilter(size=3))
+          arr = np.asarray(fg, dtype=np.float32)
+          luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+          alpha = np.clip((luma - 10.0) / 14.0, 0.0, 1.0)
+          alpha_img = Image.fromarray((alpha * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=3))
+
+          x0 = (size - target_w) // 2
+          y0 = size - target_h
+          canvas.paste(fg, (x0, y0), alpha_img)
+          canvas.save("public/icon.png")
+          PYEOF
+          fi
+      - run: npm install
+      - name: Patch asset paths
+        shell: bash
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          function patchFile(filePath) {
+            const content = fs.readFileSync(filePath, 'utf8');
+            const updated = content
+              .replaceAll('"/models/', '"./models/')
+              .replaceAll("'/models/", "'./models/")
+              .replaceAll('`/models/', '`./models/')
+              .replaceAll('"/sounds/', '"./sounds/')
+              .replaceAll("'/sounds/", "'./sounds/")
+              .replaceAll('`/sounds/', '`./sounds/');
+            if (updated !== content) fs.writeFileSync(filePath, updated);
+          }
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else if (/\.(ts|tsx|js|jsx|html|css)$/.test(entry.name)) patchFile(full);
+            }
+          }
+
+          if (fs.existsSync('src')) walk('src');
+          if (fs.existsSync('index.html')) patchFile('index.html');
+          EOF
+      - run: npx vite build --base=./
+      - run: npm install @capacitor/core @capacitor/cli @capacitor/android
+      - run: npx cap init "The Crying One" "com.thecryingone.game" --web-dir dist
+      - run: npx cap add android
+      - name: Generate Android launcher icons
+        shell: bash
+        run: |
+          if [ -f "public/icon.png" ]; then
+            mkdir -p assets
+            cp public/icon.png assets/icon.png
+            npx --yes @capacitor/assets generate --android
+          fi
+      - run: npx cap sync android
+      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TheCryingOne-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
