@@ -203,3 +203,33 @@ export class GameAudio {
     this.doorPool.forEach((a) => this.scene.remove(a));
   }
 }
+
+/** Quiet dissonant double throb for the main menu. Silent until the first click unlocks audio. */
+export function playAlarmPulse(volume: number) {
+  const c = ctx();
+  if (c.state !== "running" || volume <= 0) return;
+  for (const [delay, level] of [
+    [0, 1],
+    [0.24, 0.6],
+  ]) {
+    const at = c.currentTime + delay;
+    const gain = c.createGain();
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(0.16 * level * volume, at + 0.03);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.5);
+    gain.connect(c.destination);
+    for (const [type, from, to] of [
+      ["sine", 78, 46],
+      ["triangle", 311, 293],
+      ["triangle", 330, 309],
+    ] as const) {
+      const osc = c.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(from, at);
+      osc.frequency.exponentialRampToValueAtTime(to, at + 0.5);
+      osc.connect(gain);
+      osc.start(at);
+      osc.stop(at + 0.55);
+    }
+  }
+}

@@ -75,6 +75,13 @@ export default function GameView({ config, session, settings, onSettings, onExit
 
   useEffect(() => game.current?.applySettings(settings), [settings]);
 
+  // the final screamer interrupts an open pause menu (network matches keep running)
+  useEffect(() => {
+    if (hud?.phase !== "screamer") return;
+    setPaused(false);
+    game.current?.setPaused(false);
+  }, [hud?.phase]);
+
   // every victory goes to the leaderboard exactly once
   const recorded = useRef(false);
   useEffect(() => {
@@ -89,7 +96,7 @@ export default function GameView({ config, session, settings, onSettings, onExit
 
   return (
     <div className="relative h-full w-full select-none overflow-hidden bg-black">
-      <div ref={host} className="absolute inset-0" />
+      <div ref={host} className={cn("absolute inset-0", hud?.phase === "spectate" && "night-vision")} />
       {settings.quality === "performance" && <div className="vignette pointer-events-none absolute inset-0" />}
 
       {failure && (
@@ -117,9 +124,11 @@ export default function GameView({ config, session, settings, onSettings, onExit
         />
       )}
 
+      {playing && hud.phase === "down" && <div className="wounded-vignette pointer-events-none absolute inset-0" />}
+
       {playing && isTouch && !paused && <TouchControls game={game} light={hud.light} hidden={hud.hidden} onPause={() => pause(true)} />}
 
-      {playing && !isTouch && !hud.locked && !paused && (
+      {playing && hud.phase === "play" && hud.revive < 0 && !isTouch && !hud.locked && !paused && (
         <p className="pointer-events-none absolute inset-x-0 top-[66%] text-center text-xs uppercase tracking-[0.3em] text-stone-500">
           Кликните, чтобы захватить мышь
         </p>
@@ -144,18 +153,33 @@ export default function GameView({ config, session, settings, onSettings, onExit
         <div className="pointer-events-none absolute inset-x-0 bottom-[30%] z-10 text-center">
           <p className="logo text-4xl text-red-600">ВЫ РАНЕНЫ</p>
           <p className="mt-1 text-sm uppercase tracking-widest text-stone-300">
-            Напарник может поднять вас{isTouch ? "" : " на E"} · {hud.downLeft} с
+            Ждите помощи напарника · {hud.downLeft} с
           </p>
         </div>
       )}
 
+      {playing && !paused && hud.revive >= 0 && (
+        <div className="pointer-events-none absolute left-1/2 top-[58%] z-10 w-max max-w-[92vw] -translate-x-1/2 border border-amber-500/60 bg-black/75 px-5 py-3 text-center">
+          <p className="text-sm font-medium uppercase tracking-widest text-amber-200">
+            [Удерживайте {isTouch ? <Hand size={14} className="inline" /> : "E"}] Поднять напарника
+          </p>
+          <p className="mt-1 text-xs text-stone-400">{hud.reviveName}</p>
+          <div className="mt-2 h-1.5 bg-white/10">
+            <div className="h-full bg-amber-400" style={{ width: `${hud.revive * 100}%` }} />
+          </div>
+        </div>
+      )}
+
+      {hud?.phase === "spectate" && <Bodycam name={hud.watching} time={hud.time} />}
+
       {hud?.phase === "spectate" && !paused && (
         <div className="absolute inset-x-0 bottom-6 z-10 flex flex-col items-center gap-2 px-4 text-center">
-          <p className="bg-black/60 px-4 py-1.5 text-sm uppercase tracking-widest text-stone-200">
-            Вы погибли · наблюдение: <span className="text-emerald-300">{hud.watching}</span>
+          <p className="bg-black/60 px-4 py-1.5 text-xs uppercase tracking-widest text-stone-300">
+            Вы погибли · {isTouch ? "нажмите на экран" : "клик / A и D"} — другой игрок
           </p>
           <div className="flex gap-2">
-            <Button onClick={() => game.current?.nextSpectate()}>Следующий{!isTouch && " (Пробел)"}</Button>
+            <Button onClick={() => game.current?.nextSpectate(-1)}>← Пред.{!isTouch && " (A)"}</Button>
+            <Button onClick={() => game.current?.nextSpectate(1)}>След.{!isTouch && " (D)"} →</Button>
             <Button onClick={() => pause(true)}>Меню</Button>
           </div>
           {session?.isHost && <p className="text-xs text-amber-500/80">Вы хост: не выходите, пока напарники играют.</p>}
@@ -186,7 +210,7 @@ export default function GameView({ config, session, settings, onSettings, onExit
       {hud?.phase === "dead" && (
         <Overlay className="bg-gradient-to-b from-black/90 to-red-950/80">
           <Skull size={54} className="text-red-700" />
-          <h2 className="logo text-5xl text-red-600">ВЫ ПОГИБЛИ</h2>
+          <h2 className="logo text-5xl text-red-600">{session ? "КОМАНДА ПОГИБЛА" : "ВЫ ПОГИБЛИ"}</h2>
           <p className="text-stone-400">
             Она перестала плакать. Время: {formatTime(hud.time)} · карты: {hud.keys}/5
           </p>
@@ -212,6 +236,27 @@ export default function GameView({ config, session, settings, onSettings, onExit
           <Button onClick={() => onExit()}>В меню</Button>
         </Overlay>
       )}
+    </div>
+  );
+}
+
+/** overlay of a chest camera worn by the watched teammate */
+function Bodycam({ name, time }: { name: string; time: number }) {
+  const corner = "absolute h-10 w-10 border-emerald-200/70";
+  return (
+    <div className="pointer-events-none absolute inset-0 z-[5]">
+      <div className="scanlines absolute inset-0" />
+      <div className={cn(corner, "left-3 top-3 border-l-2 border-t-2")} />
+      <div className={cn(corner, "right-3 top-3 border-r-2 border-t-2")} />
+      <div className={cn(corner, "bottom-3 left-3 border-b-2 border-l-2")} />
+      <div className={cn(corner, "bottom-3 right-3 border-b-2 border-r-2")} />
+      <div className="absolute left-7 top-6 font-mono text-emerald-100 drop-shadow-[0_1px_3px_black]">
+        <p className="flex items-center gap-2 text-lg font-bold">
+          <span className="h-3 w-3 animate-pulse rounded-full bg-red-600" /> REC
+        </p>
+        <p className="text-xs opacity-80">BODYCAM · {formatTime(time)}</p>
+        <p className="mt-2 text-sm uppercase tracking-widest">Наблюдение: {name}</p>
+      </div>
     </div>
   );
 }
@@ -397,7 +442,14 @@ function TouchControls({
           />
         </div>
       )}
-      <button type="button" aria-label="Действие" className={cn(btn, "bottom-8 right-6 h-20 w-20")} onPointerDown={() => game.current?.interact()}>
+      <button type="button" aria-label="Действие" className={cn(btn, "bottom-8 right-6 h-20 w-20")} onPointerDown={() => {
+          game.current?.interact();
+          game.current?.setHoldUse(true);
+        }}
+        onPointerUp={() => game.current?.setHoldUse(false)}
+        onPointerCancel={() => game.current?.setHoldUse(false)}
+        onPointerLeave={() => game.current?.setHoldUse(false)}
+      >
         {hidden ? <DoorOpen size={30} /> : <Hand size={30} />}
       </button>
       <button type="button" aria-label="Фонарик" className={cn(btn, "bottom-28 right-24 h-14 w-14", light && "border-amber-300/70 text-amber-200")} onPointerDown={() => game.current?.toggleLight()}>

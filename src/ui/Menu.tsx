@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, Copy, Gamepad2, LogIn, Mic, Plus, Settings as Cog, Skull, Trophy, User, Users } from "lucide-react";
-import { startMenuScene } from "../game/menuScene";
+import { ArrowLeft, Check, Copy, Gamepad2, LogIn, Mic, Plus, Power, Settings as Cog, Skull, Trophy, User, Users } from "lucide-react";
+import { startMenuScene, type MenuScene } from "../game/menuScene";
 import { unlockAudio } from "../game/audio";
 import { createItems } from "../game/engine";
 import { CODE_LENGTH, MAX_PLAYERS, Session, makeCode } from "../game/net";
@@ -39,7 +39,41 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
   useSession(session);
   useMicKey(session);
 
-  useEffect(() => startMenuScene(bg.current!, settings.quality), [settings.quality]);
+  const scene = useRef<MenuScene | null>(null);
+  const [exitHover, setExitHover] = useState(false);
+  /** "confirm": the question is open; "gone": the player chose to leave */
+  const [quit, setQuit] = useState<"no" | "confirm" | "gone">("no");
+  const alarm = exitHover || quit === "confirm";
+
+  useEffect(() => {
+    const s = (scene.current = startMenuScene(bg.current!, settings.quality));
+    return () => s.dispose();
+  }, [settings.quality]);
+  useEffect(() => {
+    scene.current?.setVolume(settings.volume);
+    scene.current?.setAlarm(alarm);
+  }, [alarm, settings.volume, settings.quality]);
+  // browsers allow sound only after a click or a key press
+  useEffect(() => {
+    const unlock = () => void unlockAudio().catch(() => {});
+    addEventListener("pointerdown", unlock, { once: true });
+    addEventListener("keydown", unlock, { once: true });
+    return () => {
+      removeEventListener("pointerdown", unlock);
+      removeEventListener("keydown", unlock);
+    };
+  }, []);
+
+  const stay = () => {
+    setQuit("no");
+    setExitHover(false);
+  };
+  const confirmQuit = () => {
+    // works only for windows opened by a script; otherwise show the farewell screen
+    window.close();
+    setExitHover(false);
+    setQuit("gone");
+  };
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -172,7 +206,7 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-r from-black/95 via-black/35 to-transparent" />
       <div className="film pointer-events-none absolute inset-0" />
 
-      <div className="relative z-10 flex h-full max-w-xl flex-col justify-center overflow-y-auto px-6 py-6 sm:px-14">
+      <div className="relative z-10 flex h-full max-w-xl flex-col [justify-content:safe_center] overflow-y-auto px-6 py-6 sm:px-14">
         <p className="mb-1 text-[11px] uppercase tracking-[0.5em] text-red-600/90">Кооперативный хоррор · 1–6 игроков</p>
         <h1 className="logo mb-6 text-5xl leading-[0.92] text-stone-100 sm:text-7xl short:mb-3 short:text-4xl">
           THE CRYING
@@ -185,9 +219,53 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
           {item("Таблица лидеров", <Trophy size={20} />, "leaders")}
           {item("Настройки", <Cog size={20} />, "settings")}
           {item("Управление", <LogIn size={20} />, "controls")}
+          <button
+            type="button"
+            onClick={() => {
+              void unlockAudio().catch(() => {});
+              setQuit("confirm");
+            }}
+            onMouseEnter={() => setExitHover(true)}
+            onMouseLeave={() => setExitHover(false)}
+            onFocus={(e) => e.currentTarget.matches(":focus-visible") && setExitHover(true)}
+            onBlur={() => setExitHover(false)}
+            className="group mt-2 flex w-full items-center gap-4 border-l-2 border-t border-l-transparent border-t-white/10 py-2.5 pl-4 text-left text-lg uppercase tracking-[0.28em] text-stone-500 transition-all hover:border-l-red-600 hover:bg-gradient-to-r hover:from-red-900/70 hover:pl-6 hover:text-red-100 sm:text-xl"
+          >
+            <span className="text-stone-600 group-hover:text-red-400">
+              <Power size={20} />
+            </span>
+            Выйти
+          </button>
         </nav>
         {error && panel === "main" && <p className="mt-4 border-l-2 border-red-700 pl-3 text-sm text-red-300">{error}</p>}
       </div>
+
+      {quit === "confirm" && (
+        // a light backdrop: she keeps staring from behind the window
+        <div className="absolute inset-0 z-40 flex items-end justify-center bg-black/45 p-4 sm:items-center sm:justify-start sm:px-14">
+          <div role="alertdialog" aria-labelledby="quit-title" className="w-full max-w-md border border-red-900/70 bg-[#0a0607]/95 p-6 text-center shadow-[0_0_60px_rgba(120,0,0,0.45)]">
+            <p id="quit-title" className="logo text-2xl leading-snug text-stone-100">
+              Ты уверен, что хочешь уйти?
+              <br />
+              <span className="text-red-500">Она всё равно найдёт тебя...</span>
+            </p>
+            <div className="mt-6 grid grid-cols-2 gap-3">
+              <Button onClick={stay}>Остаться</Button>
+              <Button primary onClick={confirmQuit}>
+                Выйти
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {quit === "gone" && (
+        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center gap-6 bg-black p-6 text-center">
+          <p className="logo text-4xl text-red-700">Она запомнила тебя.</p>
+          <p className="text-sm text-stone-500">Браузер не даёт игре закрыть вкладку самой — закройте её (Ctrl+W / ⌘W).</p>
+          <Button onClick={stay}>Вернуться в меню</Button>
+        </div>
+      )}
 
       {panel === "solo" && (
         <Modal title="Новая игра" onClose={() => open("main")}>

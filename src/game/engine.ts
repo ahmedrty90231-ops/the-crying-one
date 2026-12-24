@@ -33,6 +33,12 @@ const RADIUS = 0.32;
 const NET_STEP = 50; // ms
 const BLEEDOUT = 45;
 const REVIVE_TIME = 3;
+const REVIVE_RADIUS = 2.5;
+/** invulnerability and speed-up after being picked up */
+const REVIVE_GRACE = 3;
+const SURGE_SPEED = 1.25;
+/** how long the camera of a wounded player falls to the floor */
+const FALL_TIME = 0.55;
 const SOLIDS: Box[] = [...WALL_BOXES, ...PROP_BOXES];
 
 export function createItems(): ItemSpawn[] {
@@ -156,6 +162,15 @@ export class Game {
   private screamDir = new THREE.Vector3(0, 0, -1);
   private downT = 0;
   private grace = 0;
+  private surge = 0;
+  private fallT = 0;
+  /** the final screamer starts with the player already lying on the floor */
+  private screamFloor = false;
+  /** wounded teammate that can be picked up right now */
+  private reviveId = "";
+  /** the touch action button is being held */
+  private holdUse = false;
+  private hemi = new THREE.HemisphereLight(0x4a566c, 0x120d0a, 0.42);
   private reviving: { id: string; t: number } | null = null;
   private watchId = "";
   private typing = false;
@@ -208,7 +223,7 @@ export class Game {
 
     this.scene.background = new THREE.Color(0x010203);
     this.scene.fog = new THREE.FogExp2(0x020304, 0.082);
-    this.scene.add(new THREE.HemisphereLight(0x4a566c, 0x120d0a, 0.42));
+    this.scene.add(this.hemi);
     this.world = new World(this.scene, ultra);
     this.world.spawnItems(config.items);
 
@@ -320,6 +335,8 @@ export class Game {
       if (this.paused || this.typing || e.target instanceof HTMLInputElement) return;
       this.keysDown.add(e.code);
       if (e.repeat) return;
+      if (e.code === "KeyA" || e.code === "ArrowLeft") this.nextSpectate(-1);
+      if (e.code === "KeyD" || e.code === "ArrowRight") this.nextSpectate(1);
       if (e.code === "Space") {
         e.preventDefault();
         if (this.phase === "intro") this.skipIntro();
@@ -385,6 +402,11 @@ export class Game {
     this.runToggle = v;
   }
 
+  /** touch: the action button is held down (needed to pick up a teammate) */
+  setHoldUse(v: boolean) {
+    this.holdUse = v;
+  }
+
   toggleLight() {
     if (this.phase !== "play") return;
     if (!this.lightOn && this.battery <= 0) return this.say("Фонарь разряжен — найдите батарейку");
@@ -404,6 +426,7 @@ export class Game {
     this.paused = p;
     if (p) {
       this.keysDown.clear();
+      this.holdUse = false;
       this.stick.x = this.stick.y = 0;
       this.dragging = null;
     }
@@ -583,11 +606,14 @@ export class Game {
   private takeHit() {
     if (this.phase !== "play" || this.grace > 0) return;
     this.reviving = null;
-    this.hp -= DIFFICULTY[this.opts.config.difficulty].damage;
     this.hurt = 1;
     this.shake = 1;
     this.note = -1;
     if (this.locker >= 0) this.leaveLocker();
+    // with a teammate on his feet a hit only knocks you down: no screamer
+    if (this.opts.net && this.someoneStanding()) return this.goDown();
+    // alone (solo, or the last one standing): health, then death
+    this.hp -= DIFFICULTY[this.opts.config.difficulty].damage;
     if (this.hp > 0) {
       this.audio.play("screamer", 0.35);
       this.say("Она ранила вас! Бегите!");
@@ -596,7 +622,12 @@ export class Game {
     this.startScreamer();
   }
 
-  private startScreamer() {
+  /** final death only */
+  private startScreamer(fromFloor = false) {
+    this.screamFloor = fromFloor;
+    this.reviving = null;
+    this.reviveId = "";
+    this.locker = -1;
     this.hp = 0;
     this.phase = "screamer";
     this.screamT = 0;
@@ -626,14 +657,15 @@ export class Game {
   private updateScreamer(dt: number) {
     this.screamT += dt;
     const t = this.screamT;
-    const fall = THREE.MathUtils.smoothstep(t, 1.8, 2.5);
+    // a wounded player is already on the floor: she comes down to him at once
+    const fall = this.screamFloor ? 1 : THREE.MathUtils.smoothstep(t, 1.8, 2.5);
     this.screamMonster.update(dt, "attack");
     // face stays ~0.6 m from the lens
     const lunge = Math.max(0, 0.5 - t * 4);
     const dist = 1.02 + lunge + fall * 0.1;
     // as the player falls she bends down to him: her face stays in view, the dress sinks below the floor
     this.screamMonster.root.position.set(this.pos.x + this.screamDir.x * dist, -fall * 1.05, this.pos.z + this.screamDir.z * dist);
-    const shake = (1 - fall) * 0.045;
+    const shake = this.screamFloor ? (t < 2.5 ? 0.035 : 0) : (1 - fall) * 0.045;
     this.camera.position.set(
       this.pos.x + (Math.random() - 0.5) * shake,
       // never below the floor level of a lying head: no clipping, no view under her dress
@@ -643,9 +675,9 @@ export class Game {
     this.camera.rotation.set(
       THREE.MathUtils.lerp(0.02, 0.16, fall) + (Math.random() - 0.5) * shake,
       this.yaw + (Math.random() - 0.5) * shake,
-      fall * 1.25 + (Math.random() - 0.5) * shake * 2,
+      fall * (this.screamFloor ? 0.3 : 1.25) + (Math.random() - 0.5) * shake * 2,
     );
-    this.screamLight.position.set(this.pos.x + this.screamDir.x * 0.2, 1.5, this.pos.z + this.screamDir.z * 0.2);
+    this.screamLight.position.set(this.pos.x + this.screamDir.x * 0.2, this.screamFloor ? 0.8 : 1.5, this.pos.z + this.screamDir.z * 0.2);
     this.screamLight.intensity = t < 3.4 ? (Math.sin(t * 38) > 0 ? 3.5 : 0.5) * (1 - fall * 0.6) : 0;
     this.flashlight.position.set(0, -0.1, 0);
     this.flashlight.intensity = Math.random() > 0.2 ? 2.5 : 0.4;
@@ -654,7 +686,6 @@ export class Game {
     if (t > 3.7) {
       this.restoreView();
       if (this.won) this.phase = "won";
-      else if (this.opts.net && this.someoneStanding()) this.goDown();
       else this.die();
     }
   }
@@ -677,9 +708,13 @@ export class Game {
   private goDown() {
     this.phase = "down";
     this.downT = BLEEDOUT;
+    this.fallT = 0;
+    this.hp = 0;
+    this.move = 0;
     this.pitch = 0;
     this.locker = -1;
-    this.audio.resume();
+    this.reviveId = "";
+    this.audio.play("door", 0.35); // dull thud of the body, no scream
     this.say("Вы ранены! Ждите, пока напарник поднимет вас", 5);
     this.opts.net?.send({ t: "state", state: this.selfState() });
   }
@@ -702,40 +737,53 @@ export class Game {
 
   private updateDown(dt: number) {
     this.downT -= dt;
-    if (this.downT <= 0 || !this.someoneStanding()) return this.die();
-    this.camera.position.set(this.pos.x, FALL_EYE, this.pos.z);
-    this.camera.rotation.set(this.pitch, this.yaw, 0.3);
+    // bled out, or nobody is left to help: this is the final death
+    if (this.downT <= 0 || !this.someoneStanding()) return this.startScreamer(true);
+    this.fallT = Math.min(FALL_TIME, this.fallT + dt);
+    const k = (this.fallT / FALL_TIME) ** 2;
+    this.camera.position.set(this.pos.x, THREE.MathUtils.lerp(EYE, FALL_EYE, k), this.pos.z);
+    this.camera.rotation.set(this.pitch, this.yaw, 0.38 * k);
     this.torch.visible = true;
     this.torch.position.set(0.23, -0.2, -0.42);
   }
 
+  private standing() {
+    return [...this.remotes.entries()].filter(([, r]) => !r.seen || r.state.alive);
+  }
+
   private updateSpectator(dt: number) {
-    const standing = [...this.remotes.entries()].filter(([, r]) => !r.seen || r.state.alive);
+    const standing = this.standing();
     if (!standing.length) return this.die();
     const [id, r] = standing.find(([id]) => id === this.watchId) ?? standing[0];
     this.watchId = id;
     const s = r.state;
     this.pos.set(r.x, 0, r.z);
-    this.camera.position.set(r.x, s.locker >= 0 ? 1.56 : EYE, r.z);
-    const k = Math.min(1, dt * 10);
-    this.pitch += (s.pitch - this.pitch) * k;
-    this.camera.rotation.set(this.pitch, r.yaw, 0);
-    this.flashlight.intensity = s.light ? 30 : 0;
+    // camera worn on the chest of the teammate: it sways with his steps
+    this.bob += dt * (s.move === 2 ? 11 : s.move === 1 ? 7 : 1.4);
+    const amp = s.move === 2 ? 0.05 : s.move === 1 ? 0.028 : 0.006;
+    this.camera.position.set(r.x, (s.locker >= 0 ? 1.56 : EYE - 0.08) + Math.sin(this.bob * 2) * amp * 0.6, r.z);
+    this.pitch += (s.pitch - this.pitch) * Math.min(1, dt * 10);
+    this.camera.rotation.set(this.pitch, r.yaw, Math.sin(this.bob) * amp * 0.35);
+    this.flashlight.intensity = s.light ? 18 : 0;
     this.cone.visible = s.light;
-    this.renderer.toneMappingExposure = s.locker >= 0 ? 2.8 : 1.15;
+    // night vision: the sensor amplifies what little light there is
+    this.hemi.intensity = 1.5;
+    this.renderer.toneMappingExposure = s.locker >= 0 ? 3 : 1.6;
   }
 
-  nextSpectate() {
-    if (this.phase !== "spectate") return;
-    const ids = [...this.remotes.entries()].filter(([, r]) => !r.seen || r.state.alive).map(([id]) => id);
-    if (ids.length) this.watchId = ids[(ids.indexOf(this.watchId) + 1) % ids.length];
+  nextSpectate(step = 1) {
+    if (this.phase !== "spectate" || this.paused) return;
+    const ids = this.standing().map(([id]) => id);
+    if (!ids.length) return;
+    const i = Math.max(0, ids.indexOf(this.watchId));
+    this.watchId = ids[(i + step + ids.length) % ids.length];
   }
 
   private hostRevive(targetId: string, byId: string) {
     const states = this.allStates();
     const target = states.find((p) => p.id === targetId);
     const by = states.find((p) => p.id === byId);
-    if (!target?.down || !by?.alive || Math.hypot(target.x - by.x, target.z - by.z) > 3) return;
+    if (!target?.down || !by?.alive || Math.hypot(target.x - by.x, target.z - by.z) > REVIVE_RADIUS + 0.7) return; // + network lag
     if (targetId === this.selfId) this.revive();
     else this.opts.net?.sendTo(targetId, { t: "revived" });
     this.announce(`${this.nameOf(byId)} поднимает на ноги: ${this.nameOf(targetId)}`);
@@ -745,25 +793,40 @@ export class Game {
     if (this.phase !== "down") return;
     this.phase = "play";
     this.hp = 50;
-    this.grace = 4;
-    this.say("Вас подняли! Бегите!");
+    this.grace = REVIVE_GRACE;
+    this.surge = REVIVE_GRACE;
+    this.say("Вас подняли! 3 секунды неуязвимости — бегите!");
   }
 
   private nameOf(id: string) {
     return this.opts.config.players.find((p) => p.id === id)?.name ?? "Игрок";
   }
 
+  private canRevive(id: string) {
+    const r = this.remotes.get(id);
+    return (
+      !!r?.state.down &&
+      this.locker < 0 &&
+      Math.hypot(r.x - this.pos.x, r.z - this.pos.z) <= REVIVE_RADIUS &&
+      lineOfSight(this.pos.x, this.pos.z, r.x, r.z, this.doorsOpen)
+    );
+  }
+
+  /** picking up lasts 3 seconds and only while E (or the touch button) is held */
   private updateRevive(dt: number) {
-    if (!this.reviving) return;
-    const r = this.remotes.get(this.reviving.id);
-    if (!r?.state.down || Math.hypot(r.x - this.pos.x, r.z - this.pos.z) > 2.2 || this.locker >= 0) {
+    const holding = this.keysDown.has("KeyE") || this.holdUse;
+    const id = this.reviving?.id ?? this.reviveId;
+    if (!holding || !id || !this.canRevive(id)) {
       this.reviving = null;
       return;
     }
+    this.reviving ??= { id, t: 0 };
     this.reviving.t += dt;
     if (this.reviving.t < REVIVE_TIME) return;
-    const id = this.reviving.id;
     this.reviving = null;
+    this.reviveId = "";
+    this.holdUse = false;
+    this.keysDown.delete("KeyE");
     if (this.isHost) this.hostRevive(id, this.selfId);
     else this.opts.net?.send({ t: "revive", id });
   }
@@ -848,7 +911,8 @@ export class Game {
     }
     const run = k.has("ShiftLeft") || k.has("ShiftRight") || this.runToggle;
     this.boost = Math.max(0, this.boost - dt);
-    const speed = run ? 4.25 * (this.boost > 0 ? 1.35 : 1) : 2.35;
+    this.surge = Math.max(0, this.surge - dt);
+    const speed = (run ? 4.25 * (this.boost > 0 ? 1.35 : 1) : 2.35) * (this.surge > 0 ? SURGE_SPEED : 1);
     this.move = 0;
     if (this.locker < 0 && len > 0.12) {
       const sin = Math.sin(this.yaw),
@@ -899,6 +963,7 @@ export class Game {
   private findInteraction() {
     this.prompt = "";
     this.action = null;
+    this.reviveId = "";
     if (this.phase !== "play") return;
     if (this.locker >= 0) {
       this.prompt = "Выйти из шкафа";
@@ -922,13 +987,6 @@ export class Game {
         this.action = fn;
       }
     };
-    for (const [id, r] of this.remotes) {
-      if (!r.state.down || !lineOfSight(this.pos.x, this.pos.z, r.x, r.z, this.doorsOpen)) continue;
-      const progress = this.reviving?.id === id ? Math.min(100, Math.round((this.reviving.t / REVIVE_TIME) * 100)) : -1;
-      consider(r.x, r.z, 2, -3, progress >= 0 ? `Поднимаем… ${progress}% — не отходите` : `Поднять: ${this.nameOf(id)}`, () => {
-        if (this.reviving?.id !== id) this.reviving = { id, t: 0 };
-      });
-    }
     const names = { key: "Взять ключ-карту", battery: "Взять батарейку", energy: "Выпить энергетик", note: "Прочитать записку" };
     for (const it of this.world.items) {
       if (this.taken.has(it.spawn.id)) continue;
@@ -949,6 +1007,22 @@ export class Game {
       if (this.isHost) this.hostExit();
       else this.opts.net?.send({ t: "exit" });
     });
+
+    // a wounded teammate wins over other actions when you look at him or stand close
+    let nearest = Infinity;
+    for (const [id, r] of this.remotes) {
+      if (!this.canRevive(id)) continue;
+      const d = Math.hypot(r.x - this.pos.x, r.z - this.pos.z);
+      const facing = d > 0.01 ? ((r.x - this.pos.x) * fx + (r.z - this.pos.z) * fz) / d : 1;
+      if (d < nearest && (facing > 0.2 || d < 1.4 || !this.action || this.reviving?.id === id)) {
+        nearest = d;
+        this.reviveId = id;
+      }
+    }
+    if (this.reviveId) {
+      this.prompt = "";
+      this.action = null;
+    }
   }
 
   /* ---------------- loop ---------------- */
@@ -1130,6 +1204,8 @@ export class Game {
       introShot: this.introShot(),
       time: this.time,
       locked: document.pointerLockElement === this.el,
+      revive: !this.reviveId ? -1 : this.reviving ? Math.min(1, this.reviving.t / REVIVE_TIME) : 0,
+      reviveName: this.reviveId ? this.nameOf(this.reviveId) : "",
       downLeft: this.phase === "down" ? Math.ceil(this.downT) : 0,
       watching: this.phase === "spectate" && this.watchId ? this.nameOf(this.watchId) : "",
       team: [...this.remotes.entries()].map(([id, r]) => ({

@@ -77,6 +77,9 @@ export interface HudState {
   time: number;
   locked: boolean;
   downLeft: number;
+  /** -1: nobody to pick up, otherwise progress 0..1 */
+  revive: number;
+  reviveName: string;
   watching: string;
   team: { name: string; status: "up" | "down" | "dead" }[];
 }
