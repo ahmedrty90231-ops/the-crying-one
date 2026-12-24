@@ -1,0 +1,88 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - name: Patch asset paths
+        shell: bash
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const path = require('path');
+
+          function patchFile(filePath) {
+            const content = fs.readFileSync(filePath, 'utf8');
+            const updated = content
+              .replaceAll('"/models/', '"./models/')
+              .replaceAll("'/models/", "'./models/")
+              .replaceAll('`/models/', '`./models/')
+              .replaceAll('"/sounds/', '"./sounds/')
+              .replaceAll("'/sounds/", "'./sounds/")
+              .replaceAll('`/sounds/', '`./sounds/');
+            if (updated !== content) fs.writeFileSync(filePath, updated);
+          }
+
+          function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else if (/\.(ts|tsx|js|jsx|html|css)$/.test(entry.name)) patchFile(full);
+            }
+          }
+
+          if (fs.existsSync('src')) walk('src');
+          if (fs.existsSync('index.html')) patchFile('index.html');
+          EOF
+      - run: npx vite build --base=./
+      - run: npm install @capacitor/core @capacitor/cli @capacitor/ios
+      - run: npx cap init "The Crying One" "com.thecryingone.game" --web-dir dist
+      - name: Add iOS platform and raise deployment target
+        shell: bash
+        run: |
+          npx cap add ios || true
+          if [ -f "ios/App/Podfile" ]; then
+            sed -i '' "s/platform :ios, '[0-9.]*'/platform :ios, '15.0'/g" ios/App/Podfile
+          fi
+          if [ -f "ios/App/App.xcodeproj/project.pbxproj" ]; then
+            sed -i '' "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]*;/IPHONEOS_DEPLOYMENT_TARGET = 15.0;/g" ios/App/App.xcodeproj/project.pbxproj
+          fi
+      - name: Add microphone permission to Info.plist
+        shell: bash
+        run: |
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Microphone is used for voice chat and voice detector'" ios/App/App/Info.plist || true
+      - run: npx cap sync ios
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          if [ -d "ios/App/App.xcworkspace" ]; then
+            TARGET_ARGS="-workspace ios/App/App.xcworkspace"
+          else
+            TARGET_ARGS="-project ios/App/App.xcodeproj"
+          fi
+          xcodebuild \
+            $TARGET_ARGS \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          mkdir -p ipa/Payload
+          cp -r build/Build/Products/Release-iphoneos/App.app ipa/Payload/
+          cd ipa && zip -r ../TheCryingOne.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TheCryingOne-iOS-IPA
+          path: TheCryingOne.ipa
