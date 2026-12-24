@@ -71,7 +71,9 @@ export interface HudState {
   hidden: boolean;
   danger: number;
   hurt: number;
-  phase: "play" | "screamer" | "down" | "spectate" | "dead" | "won";
+  /** index of the current intro cutscene shot */
+  introShot: number;
+  phase: "intro" | "play" | "screamer" | "down" | "spectate" | "dead" | "won";
   time: number;
   locked: boolean;
   downLeft: number;

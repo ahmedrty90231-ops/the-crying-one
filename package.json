@@ -11,13 +11,14 @@
   "dependencies": {
     "@fontsource/cormorant-garamond": "^5.3.1",
     "@fontsource/oswald": "^5.3.1",
+    "@trystero-p2p/mqtt": "^0.26.0",
     "clsx": "2.1.1",
     "lucide-react": "^1.96.0",
-    "peerjs": "^1.5.5",
     "react": "19.2.6",
     "react-dom": "19.2.6",
     "tailwind-merge": "3.4.0",
-    "three": "^0.188.0"
+    "three": "^0.188.0",
+    "trystero": "^0.26.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.1.17",

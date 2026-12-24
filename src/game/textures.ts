@@ -195,6 +195,18 @@ export function createTextures(ultra: boolean) {
     p.h = 0.5 - rs * 0.1 + (c[i] - 0.5) * rs * 0.5;
   });
 
+  /** Matte painted door: no rust and no gloss, so the flashlight leaves no orange hotspot */
+  const door = build(S, 1.2, (_x, _y, i, p) => {
+    const grime = step(0.45, 0.8, b[i]);
+    const chip = step(0.64, 0.66, a[i] * 0.6 + d[i] * 0.4);
+    const v = (1 - grime * 0.3 - chip * 0.35) * (1 + (c[i] - 0.5) * 0.18);
+    p.r = 56 * v;
+    p.g = 66 * v;
+    p.b = 68 * v;
+    p.rough = 0.92 + grime * 0.08;
+    p.h = 0.5 - chip * 0.08 + (c[i] - 0.5) * 0.06;
+  });
+
   const wood = build(S, 1.5, (x, y, i, p) => {
     const grain = Math.sin((x * 22 + a[i] * 6) * Math.PI) * 0.5 + 0.5;
     const plank = (y * 4) % 1 < 0.015;
@@ -231,7 +243,7 @@ export function createTextures(ultra: boolean) {
     p.h = 0.5 + (a[i] - 0.5) * 0.8;
   });
 
-  return { floor, wall, ceiling, rust, wood, brick, cloth };
+  return { floor, wall, ceiling, rust, door, wood, brick, cloth };
 }
 
 export type Textures = ReturnType<typeof createTextures>;

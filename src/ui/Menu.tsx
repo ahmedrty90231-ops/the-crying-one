@@ -9,6 +9,7 @@ import { DIFFICULTY, type Difficulty, type Gender, type MatchConfig, type Profil
 import { cn } from "../utils/cn";
 import { LobbyChat, MicButton, useMicKey, useSession } from "./Comms";
 import { Button, Modal, SettingsForm } from "./common";
+import Leaderboard from "./Leaderboard";
 
 type Panel = "main" | "solo" | "net" | "lobby" | "leaders" | "settings" | "controls";
 
@@ -34,6 +35,7 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
   const sessionRef = useRef<Session | null>(null);
   const alive = useRef(true);
   const attempt = useRef(0);
+  const abort = useRef<AbortController | null>(null);
   useSession(session);
   useMicKey(session);
 
@@ -42,7 +44,10 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
     alive.current = true;
     return () => {
       alive.current = false;
-      if (!handedOff.current) sessionRef.current?.destroy();
+      if (!handedOff.current) {
+        abort.current?.abort();
+        sessionRef.current?.destroy();
+      }
     };
   }, []);
 
@@ -54,6 +59,7 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
 
   const leave = () => {
     attempt.current++; // forget a connection that is still in progress
+    abort.current?.abort();
     session?.destroy();
     sessionRef.current = null;
     setSession(null);
@@ -84,11 +90,13 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
     setError("");
     setPending({ mode, code: roomCode });
     setPanel("lobby"); // the lobby opens at once and shows the progress
+    abort.current?.abort();
+    const signal = (abort.current = new AbortController()).signal;
     try {
       const s =
         mode === "host"
-          ? await Session.host(profile.name, profile.gender, profile.difficulty, roomCode)
-          : await Session.join(roomCode, profile.name, profile.gender);
+          ? await Session.host(profile.name, profile.gender, profile.difficulty, roomCode, signal)
+          : await Session.join(roomCode, profile.name, profile.gender, signal);
       if (!alive.current || attempt.current !== id) return s.destroy();
       attach(s);
     } catch (e) {
@@ -106,6 +114,18 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
     leave();
     open("net");
   };
+
+  const nameField = (
+    <label className="block">
+      <span className="mb-2 block text-xs uppercase tracking-[0.3em] text-stone-500">Ваше имя</span>
+      <input
+        value={profile.name}
+        maxLength={16}
+        onChange={(e) => set({ name: e.target.value })}
+        className="w-full border border-white/15 bg-black px-3 py-2.5 text-stone-100 outline-none focus:border-red-700"
+      />
+    </label>
+  );
 
   const characterPicker = (
     <div>
@@ -172,6 +192,7 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
       {panel === "solo" && (
         <Modal title="Новая игра" onClose={() => open("main")}>
           <div className="space-y-5">
+            {nameField}
             {characterPicker}
             {difficultyPicker(profile.difficulty, (difficulty) => set({ difficulty }))}
             <Button
@@ -194,15 +215,7 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
       {panel === "net" && (
         <Modal title="Сетевая игра" onClose={() => open("main")}>
           <div className="space-y-5">
-            <label className="block">
-              <span className="mb-2 block text-xs uppercase tracking-[0.3em] text-stone-500">Ваше имя</span>
-              <input
-                value={profile.name}
-                maxLength={16}
-                onChange={(e) => set({ name: e.target.value })}
-                className="w-full border border-white/15 bg-black px-3 py-2.5 text-stone-100 outline-none focus:border-red-700"
-              />
-            </label>
+            {nameField}
             {characterPicker}
             {difficultyPicker(profile.difficulty, (difficulty) => set({ difficulty }))}
             <Button primary className="w-full" onClick={() => connect("host", makeCode())}>
@@ -322,11 +335,8 @@ export default function Menu({ settings, onSettings, profile, onProfile, notice,
       )}
 
       {panel === "leaders" && (
-        <Modal title="Таблица лидеров" onClose={() => open("main")}>
-          <div className="py-8 text-center text-stone-400">
-            <Trophy size={38} className="mx-auto mb-3 text-stone-600" />
-            Рекорды появятся на этапе 2 вместе с финальной катсценой и экраном победы.
-          </div>
+        <Modal title="Таблица лидеров" onClose={() => open("main")} wide>
+          <Leaderboard />
         </Modal>
       )}
 

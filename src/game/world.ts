@@ -171,6 +171,8 @@ export class World {
     const ceilMat = pbr(tex.ceiling);
     const rustMat = pbr(tex.rust, { metalness: 0.45 });
     const woodMat = pbr(tex.wood);
+    const doorMat = pbr(tex.door, { metalness: 0, normalScale: new THREE.Vector2(0.5, 0.5) });
+    const handleMat = new THREE.MeshStandardMaterial({ color: 0x5d6163, roughness: 0.75, metalness: 0.2 });
     const clothMat = pbr(tex.cloth);
     const darkMat = new THREE.MeshStandardMaterial({ color: 0x15161a, roughness: 0.6, metalness: 0.5 });
     const steelMat = new THREE.MeshStandardMaterial({ color: 0x6b7072, roughness: 0.35, metalness: 0.8 });
@@ -232,13 +234,13 @@ export class World {
       const size = (l: number, h: number, th: number): V3 => (d.alongX ? [l, h, th] : [th, h, l]);
       const w = DOOR_W - 0.04;
       // slab with a narrow barred window
-      leaf.box(rustMat, size(w, 1.5, 0.07), along(w / 2, 0.76));
-      leaf.box(rustMat, size(w, 0.35, 0.07), along(w / 2, 2.155));
-      leaf.box(rustMat, size(0.55, 0.47, 0.07), along(0.275, 1.745));
-      leaf.box(rustMat, size(0.55, 0.47, 0.07), along(w - 0.275, 1.745));
+      leaf.box(doorMat, size(w, 1.5, 0.07), along(w / 2, 0.76));
+      leaf.box(doorMat, size(w, 0.35, 0.07), along(w / 2, 2.155));
+      leaf.box(doorMat, size(0.55, 0.47, 0.07), along(0.275, 1.745));
+      leaf.box(doorMat, size(0.55, 0.47, 0.07), along(w - 0.275, 1.745));
       for (let k = 0; k < 3; k++) leaf.box(darkMat, size(0.022, 0.47, 0.03), along(0.65 + k * 0.08, 1.745));
       for (const o of [-0.07, 0.07]) {
-        leaf.box(steelMat, size(0.16, 0.035, 0.03), along(w - 0.16, 1.05, o));
+        leaf.box(handleMat, size(0.16, 0.035, 0.03), along(w - 0.16, 1.05, o));
         leaf.box(darkMat, size(w - 0.1, 0.16, 0.012), along(w / 2, 0.16, o * 0.55));
       }
       leaf.build(pivot);
@@ -268,7 +270,7 @@ export class World {
       }
     }
 
-    this.buildExit(batch, rustMat, darkMat, steelMat);
+    this.buildExit(batch, doorMat, darkMat, steelMat);
 
     /* furniture */
     const mats = { rustMat, woodMat, clothMat, darkMat, steelMat, paperMat, redLed, boxMat };
@@ -284,13 +286,13 @@ export class World {
     /* lockers with see-through grille */
     for (const l of LOCKERS) {
       const p = matrix(l.x, l.z, l.rot);
-      batch.box(rustMat, [0.8, 2.1, 0.03], [0, 1.05, -0.36], p);
-      for (const x of [-0.39, 0.39]) batch.box(rustMat, [0.03, 2.1, 0.74], [x, 1.05, 0], p);
-      batch.box(rustMat, [0.82, 0.04, 0.76], [0, 2.11, 0], p);
-      batch.box(rustMat, [0.8, 0.06, 0.74], [0, 0.03, 0], p);
-      batch.box(rustMat, [0.74, 1.3, 0.03], [0, 0.71, 0.36], p);
-      batch.box(rustMat, [0.74, 0.34, 0.03], [0, 1.93, 0.36], p);
-      for (const x of [-0.32, 0.32]) batch.box(rustMat, [0.11, 0.42, 0.03], [x, 1.56, 0.36], p);
+      batch.box(doorMat, [0.8, 2.1, 0.03], [0, 1.05, -0.36], p);
+      for (const x of [-0.39, 0.39]) batch.box(doorMat, [0.03, 2.1, 0.74], [x, 1.05, 0], p);
+      batch.box(doorMat, [0.82, 0.04, 0.76], [0, 2.11, 0], p);
+      batch.box(doorMat, [0.8, 0.06, 0.74], [0, 0.03, 0], p);
+      batch.box(doorMat, [0.74, 1.3, 0.03], [0, 0.71, 0.36], p);
+      batch.box(doorMat, [0.74, 0.34, 0.03], [0, 1.93, 0.36], p);
+      for (const x of [-0.32, 0.32]) batch.box(doorMat, [0.11, 0.42, 0.03], [x, 1.56, 0.36], p);
       for (let k = 0; k < 6; k++) batch.box(darkMat, [0.54, 0.022, 0.035], [0, 1.38 + k * 0.072, 0.36], p, [0.35, 0, 0]);
       batch.box(steelMat, [0.035, 0.14, 0.035], [0.26, 1.1, 0.39], p);
     }
@@ -358,12 +360,12 @@ export class World {
     }
   }
 
-  private buildExit(batch: Batch, rust: THREE.Material, dark: THREE.Material, steel: THREE.Material) {
+  private buildExit(batch: Batch, leaf: THREE.Material, dark: THREE.Material, steel: THREE.Material) {
     const x = (EXIT.i + 0.5) * CELL,
       gz = GH * CELL;
     for (const s of [-1, 1]) {
       const cx = x + s * 0.6;
-      batch.box(rust, [1.18, 2.9, 0.14], [cx, 1.45, gz]);
+      batch.box(leaf, [1.18, 2.9, 0.14], [cx, 1.45, gz]);
       for (const y of [0.45, 1.45, 2.45]) batch.box(dark, [1.08, 0.1, 0.05], [cx, y, gz - 0.09]);
       batch.box(steel, [0.06, 0.5, 0.08], [x + s * 0.12, 1.2, gz - 0.12]);
     }

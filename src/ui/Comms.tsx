@@ -76,12 +76,23 @@ function ChatForm({ session, autoFocus, onDone }: { session: Session; autoFocus?
 export function LobbyChat({ session }: { session: Session }) {
   const log = useRef<HTMLDivElement>(null);
   const last = session.chat.at(-1)?.n;
+  const box = useRef<HTMLDivElement>(null);
+  // Enter jumps into the chat input (buttons keep their normal keyboard behaviour)
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if ((e.code !== "Enter" && e.code !== "NumpadEnter") || e.target !== document.body) return;
+      e.preventDefault();
+      box.current?.querySelector("input")?.focus();
+    };
+    addEventListener("keydown", key);
+    return () => removeEventListener("keydown", key);
+  }, []);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [last]);
   return (
-    <div>
-      <p className="mb-2 text-xs uppercase tracking-[0.3em] text-stone-500">Чат комнаты</p>
+    <div ref={box}>
+      <p className="mb-2 text-xs uppercase tracking-[0.3em] text-stone-500">Чат комнаты <span className="normal-case tracking-normal text-stone-600">· Enter</span></p>
       <div ref={log} className="mb-2 h-24 select-text space-y-1 overflow-y-auto border border-white/5 bg-black/60 p-2 text-sm">
         {session.chat.length === 0 && <p className="text-stone-600">Сообщений пока нет</p>}
         {session.chat.map((m) => (

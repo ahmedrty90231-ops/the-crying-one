@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import {
   BatteryMedium, DoorOpen, Flashlight, Footprints, Hand, Heart, KeyRound, Pause, Skull, Zap,
 } from "lucide-react";
-import { Game } from "../game/engine";
+import { Game, INTRO_TIME } from "../game/engine";
+import { addRecord } from "../game/leaderboard";
 import type { Session } from "../game/net";
 import { isTouch } from "../game/settings";
 import { NOTES, formatTime, type HudState, type MatchConfig, type Settings } from "../game/types";
@@ -56,7 +57,7 @@ export default function GameView({ config, session, settings, onSettings, onExit
     game.current = g;
     const esc = (e: KeyboardEvent) => {
       // Escape inside the chat input only closes the chat
-      if (e.code !== "Escape" || (e.target instanceof HTMLInputElement && e.target.type !== "range")) return;
+      if (e.code !== "Escape" || g.inIntro || (e.target instanceof HTMLInputElement && e.target.type !== "range")) return;
       setPaused((p) => {
         g.setPaused(!p);
         return !p;
@@ -73,6 +74,15 @@ export default function GameView({ config, session, settings, onSettings, onExit
   }, []);
 
   useEffect(() => game.current?.applySettings(settings), [settings]);
+
+  // every victory goes to the leaderboard exactly once
+  const recorded = useRef(false);
+  useEffect(() => {
+    if (hud?.phase !== "won" || recorded.current) return;
+    recorded.current = true;
+    const me = config.players.find((p) => p.id === (session?.id ?? "host"));
+    addRecord(me?.name ?? "", config.difficulty, hud.time);
+  }, [hud, config, session]);
 
   const playing = (hud?.phase === "play" || hud?.phase === "down") && !hud.loading;
   const inMatch = !!hud && !hud.loading && (playing || hud.phase === "spectate");
@@ -95,6 +105,8 @@ export default function GameView({ config, session, settings, onSettings, onExit
           <p className="mt-4 text-xs uppercase tracking-[0.4em] text-stone-500">Загрузка больницы…</p>
         </div>
       )}
+
+      {hud && !hud.loading && hud.phase === "intro" && <Intro shot={hud.introShot} onSkip={() => game.current?.skipIntro()} />}
 
       {hud && playing && <Hud hud={hud} />}
 
@@ -200,6 +212,37 @@ export default function GameView({ config, session, settings, onSettings, onExit
           <Button onClick={() => onExit()}>В меню</Button>
         </Overlay>
       )}
+    </div>
+  );
+}
+
+const INTRO_HINTS = [
+  { title: "Заброшенная больница", text: "Найдите 5 ключ-карт. Они лежат на столах в разных комнатах. Батарейки лечат и заряжают фонарь." },
+  { title: "Она плачет где-то рядом", text: "Она слышит бег и двери и замечает свет. Не светите ей в лицо. Прячьтесь в шкафы, пока она вас не видит." },
+  { title: "Единственный путь наружу", text: "Соберите все карты и откройте ворота «ВЫХОД» в вестибюле." },
+];
+
+function Intro({ shot, onSkip }: { shot: number; onSkip: () => void }) {
+  const hint = INTRO_HINTS[shot] ?? INTRO_HINTS[0];
+  return (
+    <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between">
+      <div className="h-[9%] bg-black" />
+      <div className="flex min-h-[9%] flex-col items-center gap-3 bg-black px-4 py-3 text-center">
+        <div key={shot} className="max-w-xl">
+          <p className="text-xs uppercase tracking-[0.4em] text-red-500">{hint.title}</p>
+          <p className="mt-1 text-sm text-stone-200 sm:text-base">{hint.text}</p>
+        </div>
+        <button
+          type="button"
+          onClick={onSkip}
+          className="pointer-events-auto border border-white/25 px-5 py-2 text-xs uppercase tracking-[0.25em] text-stone-300 hover:border-white/60 hover:text-white"
+        >
+          Пропустить{!isTouch && " (Пробел)"}
+        </button>
+        <div className="h-0.5 w-48 bg-white/10">
+          <div className="intro-progress h-full bg-red-700" style={{ animationDuration: `${INTRO_TIME}s` }} />
+        </div>
+      </div>
     </div>
   );
 }

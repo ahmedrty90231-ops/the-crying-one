@@ -202,6 +202,17 @@ export const doorInfo = DOORS.map((d) => {
   return { ...d, x, z, alongX, box };
 });
 
+/**
+ * Closed door as the monster sees it: thicker than the leaf, so that her hair,
+ * arms and forward lean never poke through it.
+ */
+export const MONSTER_DOOR_PAD = 0.3;
+export const monsterDoorBox = (d: (typeof doorInfo)[number]): Box => {
+  const px = d.alongX ? 0 : MONSTER_DOOR_PAD;
+  const pz = d.alongX ? MONSTER_DOOR_PAD : 0;
+  return { x0: d.box.x0 - px, x1: d.box.x1 + px, z0: d.box.z0 - pz, z1: d.box.z1 + pz };
+};
+
 /* ---------------- furniture ---------------- */
 
 export type FurnKind =
@@ -470,7 +481,7 @@ export function resolveCircle(
     }
 }
 
-function segHitsBox(ax: number, az: number, bx: number, bz: number, b: Box) {
+export function segHitsBox(ax: number, az: number, bx: number, bz: number, b: Box) {
   let t0 = 0,
     t1 = 1;
   const dx = bx - ax,

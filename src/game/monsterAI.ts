@@ -1,12 +1,14 @@
 import {
-  LOCKERS, MONSTER_SPAWN, PATROL_POINTS, PROP_BOXES, WALL_BOXES,
-  canWalk, doorInfo, findPath, lineOfSight, resolveCircle,
+  DOOR_W, LOCKERS, MONSTER_SPAWN, PATROL_POINTS, PROP_BOXES, WALL_BOXES,
+  canWalk, doorInfo, findPath, lineOfSight, monsterDoorBox, resolveCircle, segHitsBox,
 } from "./map";
 import { DIFFICULTY, type Difficulty, type MonsterAnim, type MonsterState, type PlayerState } from "./types";
 
 type Mode = "patrol" | "investigate" | "chase" | "search";
 
 const BODY = 0.3;
+/** she stands in front of a closed door this long before opening it */
+export const DOOR_OPEN_DELAY = 1.5;
 const BOXES = [...WALL_BOXES, ...PROP_BOXES];
 
 /** Authoritative behaviour of the Crying One; runs on the host only. */
@@ -27,6 +29,7 @@ export class MonsterAI {
   private seenAgo = 99;
   private knownLocker = -1;
   private doorWait = 0;
+  private opening: { id: number; t: number } | null = null;
   private stuck = 0;
   private difficulty: Difficulty;
 
@@ -174,6 +177,20 @@ export class MonsterAI {
   }
 
   private move(dt: number, speed: number, doors: boolean[], openDoor: (id: number) => void) {
+    if (this.opening) {
+      const { id } = this.opening;
+      if (!doors[id]) {
+        this.anim = "idle";
+        this.yaw = Math.atan2(doorInfo[id].x - this.x, doorInfo[id].z - this.z);
+        this.opening.t -= dt;
+        if (this.opening.t > 0) return;
+        openDoor(id);
+        this.doorWait = 0.5; // let the leaf swing out of the way
+        this.opening = null;
+        return;
+      }
+      this.opening = null; // somebody else opened it
+    }
     if (this.doorWait > 0) {
       this.doorWait -= dt;
       this.anim = "idle";
@@ -191,17 +208,16 @@ export class MonsterAI {
       while (this.path.length && Math.hypot(this.path[0].x - this.x, this.path[0].z - this.z) < 0.35) this.path.shift();
       if (this.path.length) next = this.path[0];
     }
-    // open any closed door in the way
-    for (const d of doorInfo) {
-      if (doors[d.id]) continue;
-      const dist = Math.hypot(d.x - this.x, d.z - this.z);
-      if (dist > 1.15) continue;
-      const towards = (d.x - this.x) * (next.x - this.x) + (d.z - this.z) * (next.z - this.z);
-      if (towards > 0 && !lineOfSight(this.x, this.z, next.x, next.z, doors)) {
-        openDoor(d.id);
-        this.doorWait = 0.75;
-        return;
-      }
+    // a closed door in the way: stop in front of it, open it after a delay
+    const closed = doorInfo.filter((d) => !doors[d.id]);
+    for (const d of closed) {
+      const across = Math.abs(d.alongX ? this.z - d.z : this.x - d.x);
+      const along = Math.abs(d.alongX ? this.x - d.x : this.z - d.z);
+      if (across > 0.95 || along > DOOR_W / 2 + 0.3) continue;
+      if (!segHitsBox(this.x, this.z, next.x, next.z, monsterDoorBox(d))) continue;
+      this.opening = { id: d.id, t: DOOR_OPEN_DELAY };
+      this.anim = "idle";
+      return;
     }
     const dx = next.x - this.x,
       dz = next.z - this.z;
@@ -215,7 +231,7 @@ export class MonsterAI {
     this.yaw += turn * Math.min(1, dt * 9);
     const step = Math.min(d, speed * dt);
     const p = { x: this.x + (dx / d) * step, z: this.z + (dz / d) * step };
-    resolveCircle(p, BODY, BOXES);
+    resolveCircle(p, BODY, closed.length ? [...BOXES, ...closed.map(monsterDoorBox)] : BOXES);
     const moved = Math.hypot(p.x - this.x, p.z - this.z);
     this.stuck = moved < step * 0.35 ? this.stuck + dt : 0;
     this.x = p.x;

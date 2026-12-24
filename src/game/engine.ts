@@ -18,6 +18,17 @@ import {
 import { World, makeCone } from "./world";
 
 const EYE = 1.64;
+/** lowest camera height after a fall */
+const FALL_EYE = 0.45;
+export const INTRO_TIME = 8;
+/** camera fly-through before the match: [from, to, look from, look to] in cells */
+const INTRO_SHOTS = (
+  [
+    [[0.7, 2.3, 4.6], [6.5, 1.9, 4.5], [5, 1.4, 4.5], [11, 1.4, 4.5]],
+    [[9.5, 2.4, 4.6], [9.5, 1.8, 8.2], [9.5, 1.4, 8], [9.5, 1.2, 11.5]],
+    [[8, 2.6, 11.2], [9.5, 1.7, 12.6], [9.5, 1.2, 14.5], [9.5, 1.5, 15]],
+  ] as [number, number, number][][]
+).map((shot) => shot.map(([i, y, j]) => new THREE.Vector3(i * CELL, y, j * CELL)));
 const RADIUS = 0.32;
 const NET_STEP = 50; // ms
 const BLEEDOUT = 45;
@@ -136,7 +147,11 @@ export class Game {
   private keys = 0;
   private won = false;
   private time = 0;
-  private phase: HudState["phase"] = "play";
+  private phase: HudState["phase"] = "intro";
+  private introT = 0;
+  private glare = 1;
+  private introStart = 0;
+  private introLook = new THREE.Vector3();
   private screamT = 0;
   private screamDir = new THREE.Vector3(0, 0, -1);
   private downT = 0;
@@ -274,7 +289,6 @@ export class Game {
     this.bindInput();
     if (net) this.bindNet(net);
     this.resize();
-    this.say("Найдите 5 ключ-карт и откройте ворота «ВЫХОД»", 7);
 
     void Promise.race([preloadModels(), new Promise((r) => setTimeout(r, 20000))]).then(async () => {
       if (this.disposed) return;
@@ -306,7 +320,11 @@ export class Game {
       if (this.paused || this.typing || e.target instanceof HTMLInputElement) return;
       this.keysDown.add(e.code);
       if (e.repeat) return;
-      if (e.code === "Space") this.nextSpectate();
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (this.phase === "intro") this.skipIntro();
+        else this.nextSpectate();
+      }
       if (e.code === "KeyE") this.interact();
       if (e.code === "KeyF") this.toggleLight();
     });
@@ -454,7 +472,7 @@ export class Game {
       light: this.lightOn && this.locker < 0,
       locker: this.locker,
       move: this.move,
-      alive: this.phase === "play",
+      alive: this.phase === "play" || this.phase === "intro",
       down: this.phase === "down",
     };
   }
@@ -499,9 +517,10 @@ export class Game {
     if (!d || Math.hypot(d.x - px, d.z - pz) > 3) return;
     const open = !this.doorsOpen[id];
     if (!open) {
-      const inWay = [this.monsterState, ...this.allStates().filter((p) => p.alive || p.down)].some(
-        (p) => Math.abs(p.x - d.x) < (d.alongX ? 0.95 : 0.45) && Math.abs(p.z - d.z) < (d.alongX ? 0.45 : 0.95),
-      );
+      const near = (p: { x: number; z: number }, gap: number) =>
+        Math.abs(p.x - d.x) < (d.alongX ? 0.95 : gap) && Math.abs(p.z - d.z) < (d.alongX ? gap : 0.95);
+      // she is bulkier than a player: her closed-door collision must not overlap her
+      const inWay = near(this.monsterState, 0.7) || this.allStates().some((p) => (p.alive || p.down) && near(p, 0.45));
       if (inWay) return;
     }
     this.setDoor(id, open);
@@ -611,16 +630,18 @@ export class Game {
     this.screamMonster.update(dt, "attack");
     // face stays ~0.6 m from the lens
     const lunge = Math.max(0, 0.5 - t * 4);
-    const dist = 1.02 + lunge + fall * 0.15;
-    this.screamMonster.root.position.set(this.pos.x + this.screamDir.x * dist, 0, this.pos.z + this.screamDir.z * dist);
+    const dist = 1.02 + lunge + fall * 0.1;
+    // as the player falls she bends down to him: her face stays in view, the dress sinks below the floor
+    this.screamMonster.root.position.set(this.pos.x + this.screamDir.x * dist, -fall * 1.05, this.pos.z + this.screamDir.z * dist);
     const shake = (1 - fall) * 0.045;
     this.camera.position.set(
       this.pos.x + (Math.random() - 0.5) * shake,
-      THREE.MathUtils.lerp(1.63, 0.22, fall) + (Math.random() - 0.5) * shake,
+      // never below the floor level of a lying head: no clipping, no view under her dress
+      Math.max(FALL_EYE, THREE.MathUtils.lerp(1.63, FALL_EYE, fall) + (Math.random() - 0.5) * shake),
       this.pos.z + (Math.random() - 0.5) * shake,
     );
     this.camera.rotation.set(
-      THREE.MathUtils.lerp(0.02, 0.75, fall) + (Math.random() - 0.5) * shake,
+      THREE.MathUtils.lerp(0.02, 0.16, fall) + (Math.random() - 0.5) * shake,
       this.yaw + (Math.random() - 0.5) * shake,
       fall * 1.25 + (Math.random() - 0.5) * shake * 2,
     );
@@ -682,7 +703,7 @@ export class Game {
   private updateDown(dt: number) {
     this.downT -= dt;
     if (this.downT <= 0 || !this.someoneStanding()) return this.die();
-    this.camera.position.set(this.pos.x, 0.42, this.pos.z);
+    this.camera.position.set(this.pos.x, FALL_EYE, this.pos.z);
     this.camera.rotation.set(this.pitch, this.yaw, 0.3);
     this.torch.visible = true;
     this.torch.position.set(0.23, -0.2, -0.42);
@@ -745,6 +766,47 @@ export class Game {
     this.reviving = null;
     if (this.isHost) this.hostRevive(id, this.selfId);
     else this.opts.net?.send({ t: "revive", id });
+  }
+
+  /* ---------------- intro cutscene ---------------- */
+
+  get inIntro() {
+    return this.phase === "intro";
+  }
+
+  /** call from a user gesture: also captures the mouse */
+  skipIntro() {
+    if (this.phase !== "intro" || this.loading) return;
+    this.endIntro();
+    if (!matchMedia("(pointer: coarse)").matches) this.requestLock();
+  }
+
+  private endIntro() {
+    this.phase = "play";
+    this.torch.visible = true;
+    this.renderer.toneMappingExposure = 1.15;
+    this.say("Найдите 5 ключ-карт и откройте ворота «ВЫХОД»", 7);
+  }
+
+  private introShot() {
+    return Math.min(INTRO_SHOTS.length - 1, Math.floor((this.introT / INTRO_TIME) * INTRO_SHOTS.length));
+  }
+
+  private updateIntro() {
+    // wall clock: the cutscene lasts 8 seconds even at a very low frame rate
+    this.introStart ||= performance.now();
+    this.introT = (performance.now() - this.introStart) / 1000;
+    if (this.introT >= INTRO_TIME) return this.endIntro();
+    const len = INTRO_TIME / INTRO_SHOTS.length;
+    const n = this.introShot();
+    const k = (this.introT - n * len) / len;
+    const [from, to, lookFrom, lookTo] = INTRO_SHOTS[n];
+    this.camera.position.lerpVectors(from, to, k);
+    this.camera.lookAt(this.introLook.lerpVectors(lookFrom, lookTo, k));
+    this.torch.visible = false;
+    // fade through black between shots
+    const edge = Math.min(k, 1 - k) * len;
+    this.renderer.toneMappingExposure = 1.5 * Math.min(1, edge / 0.35);
   }
 
   /* ---------------- local player ---------------- */
@@ -822,6 +884,16 @@ export class Game {
     this.camera.rotation.set(this.pitch, this.yaw, this.move ? Math.sin(this.bob) * amp * 0.12 : 0);
     this.torch.position.set(0.23 + Math.cos(this.bob) * amp * 0.25, -0.2 + Math.abs(Math.sin(this.bob)) * amp * 0.3, -0.42);
     this.torch.visible = this.locker < 0;
+  }
+
+  /** 0.3 right against a wall or closed door .. 1 with 3 m of free space ahead */
+  private clearance() {
+    const fx = -Math.sin(this.yaw),
+      fz = -Math.cos(this.yaw);
+    for (const d of [0.7, 1.1, 1.6, 2.2, 3])
+      if (!lineOfSight(this.pos.x, this.pos.z, this.pos.x + fx * d, this.pos.z + fz * d, this.doorsOpen))
+        return Math.max(0.3, d / 3.4);
+    return 1;
   }
 
   private findInteraction() {
@@ -913,14 +985,16 @@ export class Game {
       return;
     }
     this.grace = Math.max(0, this.grace - dt);
-    if (this.phase === "play") {
+    if (this.phase === "intro") this.updateIntro();
+    else if (this.phase === "play") {
       this.updatePlayer(dt);
       this.updateRevive(dt);
     } else if (this.phase === "screamer") this.updateScreamer(dt);
     else if (this.phase === "down") this.updateDown(dt);
     else if (this.phase === "spectate") this.updateSpectator(dt);
 
-    if (this.isHost && !this.won) {
+    // the monster and the match clock wait until the cutscene is over
+    if (this.isHost && !this.won && this.phase !== "intro") {
       this.time += dt;
       this.ai!.update(
         dt,
@@ -996,7 +1070,9 @@ export class Game {
       let power = this.lightOn && this.locker < 0 ? 1 : 0;
       if (power && dist < 6 && Math.random() < 0.08 + (6 - dist) * 0.07) power = Math.random() * 0.25;
       if (power && this.battery < 15) power *= 0.55 + Math.random() * 0.2;
-      this.flashlight.intensity = 30 * power;
+      // dim the beam in front of a close obstacle so that it does not burn a white blot into it
+      this.glare += (this.clearance() - this.glare) * Math.min(1, dt * 8);
+      this.flashlight.intensity = 30 * power * this.glare;
       // eyes adapt to the dark inside a locker
       this.renderer.toneMappingExposure = this.locker >= 0 ? 2.8 : 1.15;
       this.cone.visible = this.dust.visible = power > 0.2;
@@ -1004,6 +1080,9 @@ export class Game {
       this.audio.update(dist, this.move, moveAnim, this.boost > 0);
     } else if (this.phase === "spectate") {
       this.audio.update(dist, 0, ms.anim === "run" ? 2 : ms.anim === "walk" ? 1 : 0, false);
+    } else if (this.phase === "intro") {
+      this.flashlight.intensity = 22;
+      this.cone.visible = this.dust.visible = false;
     } else if (this.phase !== "screamer") {
       this.flashlight.intensity = this.phase === "won" ? 20 : 0;
       this.cone.visible = this.dust.visible = false;
@@ -1048,6 +1127,7 @@ export class Game {
       danger: Math.max(0, Math.min(1, (14 - dist) / 12)),
       hurt: this.hurt,
       phase: this.phase,
+      introShot: this.introShot(),
       time: this.time,
       locked: document.pointerLockElement === this.el,
       downLeft: this.phase === "down" ? Math.ceil(this.downT) : 0,
